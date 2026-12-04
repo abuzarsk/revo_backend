@@ -34,9 +34,11 @@ class RevoOrderHistoryController extends Controller
         $perPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : Pagination_Default_Subsmission_Per_Page;
         $page = max(1, $page);
         $perPage = max(1, $perPage);
+        $status = isset($_GET['status']) ? (string)$_GET['status'] : '';
+        $search = isset($_GET['search']) ? (string)$_GET['search'] : '';
 
         $orderHistoryModel = $this->model('RevoOrderHistory');
-        $result = $orderHistoryModel->getByUserIdPaginated((int)$user['sub'], $page, $perPage);
+        $result = $orderHistoryModel->getByUserIdPaginated((int)$user['sub'], $page, $perPage, $status, $search);
 
         $this->success($result, 'Order history retrieved successfully');
     }

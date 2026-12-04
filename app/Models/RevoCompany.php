@@ -70,6 +70,8 @@ class RevoCompany extends Model
     {
         $sql = "SELECT 
                     id,
+                    id as company,
+                    company_name,
                     company_name as name,
                     revo_user_id,
                     logo,
@@ -98,7 +100,9 @@ class RevoCompany extends Model
     public function getByUserId(int $userId): ?array
     {
         $sql = "SELECT 
+                    id,
                     id as company,
+                    company_name,
                     company_name as name,
                     revo_user_id,
                     logo,
@@ -260,6 +264,40 @@ class RevoCompany extends Model
 
         $stmt = $this->getDb()->prepare($sql);
         return $stmt->execute($params);
+    }
+
+    /**
+     * Alias is shared by companies and mediators. Match is case-insensitive.
+     */
+    public function isAliasTaken(string $alias, ?int $exceptCompanyId = null, ?int $exceptMediatorId = null): bool
+    {
+        $alias = trim($alias);
+        if ($alias === '') {
+            return false;
+        }
+
+        $companySql = "SELECT 1 FROM {$this->table} WHERE LOWER(TRIM(alias)) = LOWER(:alias)";
+        if ($exceptCompanyId !== null && $exceptCompanyId > 0) {
+            $companySql .= ' AND id <> :except_company';
+        }
+        $mediatorSql = "SELECT 1 FROM revo_mediator WHERE LOWER(TRIM(alias)) = LOWER(:alias_mediator)";
+        if ($exceptMediatorId !== null && $exceptMediatorId > 0) {
+            $mediatorSql .= ' AND id <> :except_mediator';
+        }
+
+        $sql = "SELECT 1 FROM ({$companySql} UNION ALL {$mediatorSql}) taken LIMIT 1";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':alias', $alias, PDO::PARAM_STR);
+        $stmt->bindValue(':alias_mediator', $alias, PDO::PARAM_STR);
+        if ($exceptCompanyId !== null && $exceptCompanyId > 0) {
+            $stmt->bindValue(':except_company', $exceptCompanyId, PDO::PARAM_INT);
+        }
+        if ($exceptMediatorId !== null && $exceptMediatorId > 0) {
+            $stmt->bindValue(':except_mediator', $exceptMediatorId, PDO::PARAM_INT);
+        }
+        $stmt->execute();
+
+        return (bool)$stmt->fetchColumn();
     }
 
     public function delete(int $id): bool

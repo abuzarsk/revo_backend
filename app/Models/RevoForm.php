@@ -236,10 +236,11 @@ class RevoForm extends Model
     public function getByPromoteId(int $promoteId, int $userId=null, int $formType=1): ?array
     {
 
-        $where = "";
-        if($userId){
-            $where = " AND user_id = :user_id";    
-        }
+        // Per-user max_submission_by_one is scoped to this promote link
+        // (company promote vs mediator promote are separate).
+        $submissionCountSql = $userId
+            ? "(SELECT COUNT(*) FROM revo_form_submission WHERE form_id = f.id AND user_id = :user_id AND promote_id = pp.id) as submission_count"
+            : "0 as submission_count";
         $somegets = "p.is_multiple_submission_by_one as is_multiple_submission_by_one,
         p.max_submission_by_one as max_submission_by_one,
         p.default_completed_order as default_completed_order
@@ -251,14 +252,32 @@ class RevoForm extends Model
             0 as default_completed_order
             ";
         }
+        // Product order limit is shared across all promote links for this form.
+        $totalSubmissionSql = "(SELECT COUNT(*) FROM revo_form_submission WHERE form_id = f.id) as total_submission_count";
         $sql = "SELECT f.*,
         $somegets,
         p.id as product_id,
         p.name as product_name,
         p.photo as product_image,
+        p.product_link as product_link,
+        p.order_limit as order_limit,
         b.brand_name as brand_name,
+        pp.id as promote_id,
         pp.common_id,
-        (SELECT COUNT(*) FROM revo_form_submission WHERE form_id = f.id $where  AND promote_id = pp.id) as submission_count
+        COALESCE(pp.less, (
+            SELECT company_pp.less
+            FROM revo_products_promote AS company_pp
+            INNER JOIN revo_common_ids AS company_co
+                ON company_co.unique_id = company_pp.common_id
+                AND company_co.company_id = p.company_id
+                AND company_co.mediator_id = -1
+            WHERE company_pp.product_id = p.id
+              AND company_pp.less IS NOT NULL
+            ORDER BY company_pp.id DESC
+            LIMIT 1
+        ), p.less) AS promote_less,
+        $submissionCountSql,
+        $totalSubmissionSql
          FROM `revo_products_promote` AS pp 
         INNER JOIN revo_forms AS f ON pp.product_id=f.product_id
         INNER JOIN revo_products AS p ON pp.product_id=p.id
@@ -277,8 +296,6 @@ class RevoForm extends Model
         //print_r($result);
 
         if($result!="" && $result!=null && $result!="null" && $result!="undefined"){
-        
-           $result['submission_count'] = 0;
            $sql_unique = "SELECT * FROM revo_common_ids WHERE unique_id = :unique_id";
            $stmt_unique = $this->getDb()->prepare($sql_unique);
            $stmt_unique->bindValue(':unique_id', $result['common_id'], PDO::PARAM_INT);
@@ -307,8 +324,44 @@ class RevoForm extends Model
            }
         }
 
+        if (isset($result['form_json'])) {
+            // Always hide Less on fill forms; value is taken from promote.
+            $result['form_json'] = self::stripBreadcrumb((string)$result['form_json']);
+        }
+
         
         return $result!="" && $result!=null && $result!="null" && $result!="undefined" ? $result : [];
+    }
+
+    /**
+     * Remove heading fields the app renders as the form breadcrumb,
+     * and Less fields (less comes from company/mediator promote).
+     */
+    public static function stripBreadcrumb(string $formJson): string
+    {
+        $fields = json_decode($formJson, true);
+        if (!is_array($fields)) {
+            return $formJson;
+        }
+
+        $fields = array_values(array_filter($fields, static function ($field) {
+            if (!is_array($field)) {
+                return true;
+            }
+            $type = strtolower((string)($field['type'] ?? ''));
+            if ($type === 'heading') {
+                return false;
+            }
+            $id = strtolower((string)($field['id'] ?? ''));
+            $label = strtolower(trim((string)($field['label'] ?? '')));
+            if ($id === 'fixed_less' || $id === 'less' || $label === 'less') {
+                return false;
+            }
+            return true;
+        }));
+
+        $encoded = json_encode($fields);
+        return $encoded === false ? $formJson : $encoded;
     }
 
 

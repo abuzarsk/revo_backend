@@ -121,6 +121,32 @@ class RevoProductPromoteController extends Controller
             return;
         }
 
+        if (array_key_exists('googlesheet_url', $data)) {
+            $data['googlesheet_url'] = trim((string)$data['googlesheet_url']);
+            if ($data['googlesheet_url'] === '') {
+                unset($data['googlesheet_url']);
+            }
+        }
+
+        if ((int)$data['status'] === 1) {
+            if (isset($data['less']) && $data['less'] !== '' && is_numeric($data['less'])) {
+                $data['less'] = round((float)$data['less'], 2);
+            } elseif (isset($product['less']) && $product['less'] !== '' && is_numeric($product['less'])) {
+                $data['less'] = round((float)$product['less'], 2);
+            } else {
+                $this->error('Less amount is required when promoting a product.', 400);
+                return;
+            }
+            if ($data['less'] < 0) {
+                $this->error('Less amount cannot be negative.', 400);
+                return;
+            }
+        } elseif (isset($data['less']) && $data['less'] !== '' && is_numeric($data['less'])) {
+            $data['less'] = round((float)$data['less'], 2);
+        } else {
+            unset($data['less']);
+        }
+
         $productPromoteModel = $this->model('RevoProductPromote');
         $productPromote = $productPromoteModel->getByProductIdByMediator((int)$data['product_id'], (int)$data['common_id']);
 
@@ -145,6 +171,11 @@ class RevoProductPromoteController extends Controller
         }
 
         if ($result['status'] && $result['error'] === 201) {
+            $this->model('RevoNotification')->onMediatorPromotion(
+                (int)$user['sub'],
+                (int)$data['product_id'],
+                (int)$data['status']
+            );
             $response = [
                 'id' => (int)$result['id'],
                 'product_id' => (int)$data['product_id'],

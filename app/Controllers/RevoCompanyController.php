@@ -64,6 +64,424 @@ class RevoCompanyController extends Controller
     }
 
     /**
+     * GET /admin/companies/{id}
+     * Super-admin company detail: profile, connected users, and products
+     * (promoted / not promoted / demoted).
+     */
+    public function adminDetail($id = null)
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view company details.', 403);
+            return;
+        }
+
+        $id = (int)($id ?? ($this->params['id'] ?? 0));
+        if ($id <= 0) {
+            $this->error('Company ID is required', 400);
+            return;
+        }
+
+        $companyModel = $this->model('RevoCompany');
+        $company = $companyModel->getById($id);
+        if (!$company) {
+            $this->notFound('Company not found');
+            return;
+        }
+
+        if (!isset($company['company'])) {
+            $company['company'] = (int)$company['id'];
+        }
+
+        $ownerId = (int)($company['revo_user_id'] ?? 0);
+        if ($ownerId > 0) {
+            $owner = $this->model('RevoUser')->getById($ownerId);
+            if ($owner) {
+                $company['user'] = $owner;
+            }
+        }
+
+        $connectModel = $this->model('RevoConnect');
+        $connectedCount = $connectModel->countConnectedUsers($id, 'company_id', 1);
+        $blockedCount = $connectModel->countConnectedUsers($id, 'company_id', 3);
+        $productCounts = $this->model('RevoProduct')->getAdminCompanyProductCounts($id);
+
+        $this->success([
+            'company' => $company,
+            'summary' => [
+                'connected_users' => $connectedCount,
+                'blocked_users' => $blockedCount,
+                'products_total' => (int)$productCounts['total'],
+                'products_promoted' => (int)$productCounts['promoted'],
+                'products_not_promoted' => (int)$productCounts['not_promoted'],
+                'products_demoted' => (int)$productCounts['demoted'],
+            ],
+        ], 'Company detail retrieved successfully');
+    }
+
+    /**
+     * GET /admin/companies/{id}/users?page=1&per_page=20&status=1&search=
+     * Super-admin paginated connected users for a company (search by name).
+     */
+    public function adminConnectedUsers($id = null)
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view company users.', 403);
+            return;
+        }
+
+        $id = (int)($id ?? ($this->params['id'] ?? 0));
+        if ($id <= 0) {
+            $this->error('Company ID is required', 400);
+            return;
+        }
+
+        $companyModel = $this->model('RevoCompany');
+        $company = $companyModel->getById($id);
+        if (!$company) {
+            $this->notFound('Company not found');
+            return;
+        }
+        if (!isset($company['company'])) {
+            $company['company'] = (int)$company['id'];
+        }
+
+        $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+        $perPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 20;
+        $status = isset($_GET['status']) ? (int)$_GET['status'] : 1;
+        $search = isset($_GET['search']) ? trim((string)$_GET['search']) : '';
+        if (!in_array($status, [1, 3], true)) {
+            $status = 1;
+        }
+
+        $result = $this->model('RevoConnect')->getConnectedUsersPaginated(
+            $id,
+            'company_id',
+            $status,
+            $page,
+            $perPage,
+            $search
+        );
+
+        $this->success([
+            'company' => [
+                'id' => (int)$company['id'],
+                'company' => (int)$company['company'],
+                'name' => $company['name'] ?? null,
+                'alias' => $company['alias'] ?? null,
+            ],
+            'status' => $status,
+            'search' => $search,
+            'data' => $result['data'],
+            'pagination' => $result['pagination'],
+            'counts' => [
+                'connected' => $this->model('RevoConnect')->countConnectedUsers($id, 'company_id', 1),
+                'blocked' => $this->model('RevoConnect')->countConnectedUsers($id, 'company_id', 3),
+            ],
+        ], 'Company users retrieved successfully');
+    }
+
+    /**
+     * GET /admin/companies/{id}/products?page=1&per_page=20&promotion=all&search=
+     */
+    public function adminProducts($id = null)
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view company products.', 403);
+            return;
+        }
+
+        $id = (int)($id ?? ($this->params['id'] ?? 0));
+        if ($id <= 0) {
+            $this->error('Company ID is required', 400);
+            return;
+        }
+
+        $company = $this->model('RevoCompany')->getById($id);
+        if (!$company) {
+            $this->notFound('Company not found');
+            return;
+        }
+        if (!isset($company['company'])) {
+            $company['company'] = (int)$company['id'];
+        }
+
+        $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+        $perPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 20;
+        $promotion = isset($_GET['promotion']) ? (string)$_GET['promotion'] : 'all';
+        $search = isset($_GET['search']) ? trim((string)$_GET['search']) : '';
+
+        $productModel = $this->model('RevoProduct');
+        $result = $productModel->getAdminCompanyProductsPaginated($id, $page, $perPage, $promotion, $search);
+        $counts = $productModel->getAdminCompanyProductCounts($id);
+
+        $this->success([
+            'company' => [
+                'id' => (int)$company['id'],
+                'company' => (int)$company['company'],
+                'name' => $company['name'] ?? null,
+                'alias' => $company['alias'] ?? null,
+            ],
+            'promotion' => $promotion,
+            'search' => $search,
+            'data' => $result['data'],
+            'pagination' => $result['pagination'],
+            'counts' => $counts,
+        ], 'Company products retrieved successfully');
+    }
+
+    /**
+     * GET /admin/companies/{id}/products/{product_id}
+     * Super-admin product detail with paginated submissions (default) or refunds.
+     * Query: tab=submissions|refunds&page=1&per_page=20&search=
+     */
+    public function adminProductDetail($id = null, $product_id = null)
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view product detail.', 403);
+            return;
+        }
+
+        $ids = $this->resolveAdminCompanyProductIds($id, $product_id);
+        if (!$ids) {
+            return;
+        }
+        [$companyId, $productId] = $ids;
+
+        $product = $this->assertAdminCompanyProduct($companyId, $productId);
+        if (!$product) {
+            return;
+        }
+
+        $tab = isset($_GET['tab']) ? (string)$_GET['tab'] : 'submissions';
+        if (!in_array($tab, ['submissions', 'refunds'], true)) {
+            $tab = 'submissions';
+        }
+        $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+        $perPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 20;
+        $search = isset($_GET['search']) ? trim((string)$_GET['search']) : '';
+        $status = isset($_GET['status']) ? (string)$_GET['status'] : 'all';
+
+        if ($tab === 'refunds') {
+            $result = $this->model('RevoRefundSubmission')->getCompanyRefundsPaginated(
+                $companyId,
+                $page,
+                $perPage,
+                $status,
+                $search,
+                $productId
+            );
+        } else {
+            $result = $this->model('RevoFormSubmission')->getAdminProductSubmissionsPaginated(
+                $companyId,
+                $productId,
+                $page,
+                $perPage,
+                $status,
+                $search
+            );
+        }
+
+        $this->success([
+            'company_id' => $companyId,
+            'tab' => $tab,
+            'product' => $this->formatAdminProductPayload($product),
+            'data' => $result['data'] ?? [],
+            'counts' => $result['counts'] ?? [],
+            'pagination' => $result['pagination'] ?? [],
+        ], 'Product detail retrieved successfully');
+    }
+
+    /**
+     * GET /admin/companies/{id}/products/{product_id}/submissions
+     */
+    public function adminProductSubmissions($id = null, $product_id = null)
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view product submissions.', 403);
+            return;
+        }
+
+        $ids = $this->resolveAdminCompanyProductIds($id, $product_id);
+        if (!$ids) {
+            return;
+        }
+        [$companyId, $productId] = $ids;
+
+        $product = $this->assertAdminCompanyProduct($companyId, $productId);
+        if (!$product) {
+            return;
+        }
+
+        $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+        $perPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 20;
+        $status = isset($_GET['status']) ? (string)$_GET['status'] : 'all';
+        $search = isset($_GET['search']) ? trim((string)$_GET['search']) : '';
+
+        $result = $this->model('RevoFormSubmission')->getAdminProductSubmissionsPaginated(
+            $companyId,
+            $productId,
+            $page,
+            $perPage,
+            $status,
+            $search
+        );
+
+        $this->success([
+            'company_id' => $companyId,
+            'product' => $this->formatAdminProductPayload($product),
+            'data' => $result['data'] ?? [],
+            'counts' => $result['counts'] ?? [],
+            'pagination' => $result['pagination'] ?? [],
+        ], 'Product submissions retrieved successfully');
+    }
+
+    /**
+     * GET /admin/companies/{id}/products/{product_id}/refunds
+     */
+    public function adminProductRefunds($id = null, $product_id = null)
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view product refunds.', 403);
+            return;
+        }
+
+        $ids = $this->resolveAdminCompanyProductIds($id, $product_id);
+        if (!$ids) {
+            return;
+        }
+        [$companyId, $productId] = $ids;
+
+        $product = $this->assertAdminCompanyProduct($companyId, $productId);
+        if (!$product) {
+            return;
+        }
+
+        $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
+        $perPage = isset($_GET['per_page']) ? (int)$_GET['per_page'] : 20;
+        $status = isset($_GET['status']) ? (string)$_GET['status'] : 'all';
+        $search = isset($_GET['search']) ? trim((string)$_GET['search']) : '';
+
+        $result = $this->model('RevoRefundSubmission')->getCompanyRefundsPaginated(
+            $companyId,
+            $page,
+            $perPage,
+            $status,
+            $search,
+            $productId
+        );
+
+        $this->success([
+            'company_id' => $companyId,
+            'product' => $this->formatAdminProductPayload($product),
+            'data' => $result['data'] ?? [],
+            'counts' => $result['counts'] ?? [],
+            'pagination' => $result['pagination'] ?? [],
+        ], 'Product refunds retrieved successfully');
+    }
+
+    /**
+     * @return array{0:int,1:int}|null
+     */
+    private function resolveAdminCompanyProductIds($id = null, $product_id = null): ?array
+    {
+        $companyId = (int)($id ?? ($this->params['id'] ?? 0));
+        $productId = (int)($product_id ?? ($this->params['product_id'] ?? ($this->params['productId'] ?? 0)));
+        if ($companyId <= 0 || $productId <= 0) {
+            $this->error('Company ID and product ID are required', 400);
+            return null;
+        }
+        return [$companyId, $productId];
+    }
+
+    private function formatAdminProductPayload(array $product): array
+    {
+        return [
+            'id' => (int)($product['id'] ?? 0),
+            'name' => $product['name'] ?? null,
+            'brand_name' => $product['brand_name'] ?? null,
+            'status' => isset($product['product_status'])
+                ? (int)$product['product_status']
+                : (int)($product['status'] ?? 0),
+            'promote_id' => (int)($product['promote_id'] ?? 0),
+            'promote_status' => (int)($product['promote_status'] ?? 0),
+            'submission_count' => (int)($product['submission_count'] ?? 0),
+            'refund_submission_count' => (int)($product['refund_submission_count'] ?? 0),
+            'product_link' => $product['product_link'] ?? null,
+        ];
+    }
+
+    private function assertAdminCompanyProduct(int $companyId, int $productId): ?array
+    {
+        $company = $this->model('RevoCompany')->getById($companyId);
+        if (!$company) {
+            $this->notFound('Company not found');
+            return null;
+        }
+
+        $product = $this->model('RevoProduct')->getAdminCompanyProduct($companyId, $productId);
+        if (!$product) {
+            $this->notFound('Product not found for this company');
+            return null;
+        }
+
+        return $product;
+    }
+
+    /**
      * POST /revo-companies - create new company
      *
      * Expected JSON body fields (matching DB columns):
@@ -496,5 +914,180 @@ class RevoCompanyController extends Controller
         $companies = $companyModel->searchByAlias($alias, $user);
         $this->success($companies, 'Companies retrieved successfully');
     }
-}
 
+    /**
+     * GET /company/profile — company record for the logged-in company user.
+     */
+    public function profile()
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+
+        $role = (int)($user['role'] ?? 0);
+        if ($role !== 1 && $role !== 2) {
+            $this->error('You are not authorized to view a company profile.', 403);
+            return;
+        }
+
+        $companyModel = $this->model('RevoCompany');
+        if ($role === 2) {
+            $company = $companyModel->getByUserId((int)$user['sub']);
+        } else {
+            $id = isset($_GET['id']) ? (int)$_GET['id'] : 0;
+            $company = $id > 0 ? $companyModel->getById($id) : null;
+            if ($company && !isset($company['company'])) {
+                $company['company'] = (int)$company['id'];
+            }
+        }
+
+        if (!$company) {
+            $this->error('Company not found', 404);
+            return;
+        }
+
+        $ownerId = (int)($company['revo_user_id'] ?? $user['sub']);
+        $userModel = $this->model('RevoUser');
+        $owner = $userModel->getById($ownerId);
+        if ($owner) {
+            $company['user'] = $owner;
+        }
+
+        $this->success($company, 'Company retrieved successfully');
+    }
+
+    /**
+     * POST /company/{id}/update — update company profile fields.
+     */
+    public function updateProfile()
+    {
+        if ($this->getMethod() !== 'POST') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+
+        $role = (int)($user['role'] ?? 0);
+        if ($role !== 1 && $role !== 2) {
+            $this->error('You are not authorized to update a company profile.', 403);
+            return;
+        }
+
+        $id = (int)($this->params['id'] ?? 0);
+        if ($id <= 0) {
+            $this->error('Company ID is required', 400);
+            return;
+        }
+
+        $companyModel = $this->model('RevoCompany');
+        if ($role === 2) {
+            $own = $companyModel->getByUserId((int)$user['sub']);
+            if (!$own || (int)$own['company'] !== $id) {
+                $this->error('You are not authorized to update this company.', 403);
+                return;
+            }
+        }
+
+        $data = $_POST;
+        if (!is_array($data) || $data === []) {
+            $data = $this->getRequestBody();
+        }
+        if (!is_array($data)) {
+            $data = [];
+        }
+
+        $payload = ['updated_by' => (int)$user['sub']];
+        if (isset($data['alias'])) {
+            $payload['alias'] = trim((string)$data['alias']);
+            if ($payload['alias'] === '') {
+                $this->error('Alias is required', 400);
+                return;
+            }
+            if ($companyModel->isAliasTaken($payload['alias'], $id, null)) {
+                $this->error('This alias is already in use.', 409);
+                return;
+            }
+        }
+        if (isset($data['company_name'])) {
+            $payload['company_name'] = trim((string)$data['company_name']);
+        } elseif (isset($data['name']) && !isset($data['email'])) {
+            $payload['company_name'] = trim((string)$data['name']);
+        }
+        if (isset($data['company_size']) && $data['company_size'] !== '') {
+            $payload['company_size'] = $data['company_size'];
+        } elseif (isset($data['size']) && $data['size'] !== '') {
+            $payload['company_size'] = $data['size'];
+        }
+        if (isset($data['group_link'])) {
+            $payload['group_link'] = trim((string)$data['group_link']);
+        }
+        if (isset($data['slot_in_a_month'])) {
+            $payload['slot_in_a_month'] = $data['slot_in_a_month'];
+        }
+        if (isset($data['description'])) {
+            $payload['description'] = trim((string)$data['description']);
+        }
+
+        if (!empty($_FILES['logo']) && $_FILES['logo']['error'] === UPLOAD_ERR_OK) {
+            $uploadResult = handlePhotoUpload($_FILES['logo'], COMPANY_UPLOAD_DIR);
+            if (!$uploadResult['success']) {
+                $this->error($uploadResult['message'], $uploadResult['code'] ?? 400);
+                return;
+            }
+            $payload['logo'] = $uploadResult['filename'];
+        }
+
+        $updated = $companyModel->update($id, $payload);
+        if (!$updated) {
+            $this->error('Failed to update company', 500);
+            return;
+        }
+
+        $ownerId = (int)($user['sub']);
+        $existing = $role === 2 ? ($own ?? null) : $companyModel->getById($id);
+        if ($existing && isset($existing['revo_user_id'])) {
+            $ownerId = (int)$existing['revo_user_id'];
+        }
+        $userPayload = ['updated_by' => (int)$user['sub']];
+        if (isset($data['name']) && trim((string)$data['name']) !== '') {
+            $userPayload['revo_user_name'] = trim((string)$data['name']);
+        }
+        if (isset($data['email']) && trim((string)$data['email']) !== '') {
+            $userPayload['revo_user_email'] = trim((string)$data['email']);
+        }
+        if (isset($data['phone'])) {
+            $userPayload['revo_user_phone'] = trim((string)$data['phone']);
+        }
+        if (count($userPayload) > 1) {
+            $userModel = $this->model('RevoUser');
+            $userModel->update($ownerId, $userPayload);
+        }
+
+        $company = $companyModel->getByUserId($ownerId);
+        if (!$company) {
+            $company = $companyModel->getById($id);
+            if ($company && !isset($company['company'])) {
+                $company['company'] = (int)$company['id'];
+            }
+        }
+        if ($company) {
+            $owner = $this->model('RevoUser')->getById($ownerId);
+            if ($owner) {
+                $company['user'] = $owner;
+            }
+        }
+
+        $this->success($company, 'Company updated successfully');
+    }
+
+}

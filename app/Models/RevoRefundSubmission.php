@@ -45,6 +45,42 @@ class RevoRefundSubmission extends Model
         return $row !== false ? $row : null;
     }
 
+    /**
+     * Ownership context for accept/reject authorization.
+     *
+     * @return array{product_company_id:int,promote_status:int,promote_company_id:int,promote_mediator_id:int}|null
+     */
+    public function getReviewContextBySubmissionId(int $formSubmissionId): ?array
+    {
+        $sql = "SELECT
+                    p.company_id AS product_company_id,
+                    pp.status AS promote_status,
+                    ci.company_id AS promote_company_id,
+                    ci.mediator_id AS promote_mediator_id
+                FROM revo_form_submission AS s
+                INNER JOIN revo_forms AS f ON f.id = s.form_id
+                INNER JOIN revo_products AS p ON p.id = f.product_id
+                INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id
+                INNER JOIN revo_common_ids AS ci ON ci.unique_id = pp.common_id
+                WHERE s.id = :submission_id
+                LIMIT 1";
+
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':submission_id', $formSubmissionId, PDO::PARAM_INT);
+        $stmt->execute();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row === false) {
+            return null;
+        }
+
+        return [
+            'product_company_id' => (int)$row['product_company_id'],
+            'promote_status' => (int)$row['promote_status'],
+            'promote_company_id' => (int)$row['promote_company_id'],
+            'promote_mediator_id' => (int)$row['promote_mediator_id'],
+        ];
+    }
+
     public function getAllBySubmissionId(int $submissionId): array
     {
         $sql = "SELECT
@@ -226,6 +262,23 @@ class RevoRefundSubmission extends Model
         $now = date('Y-m-d H:i:s');
         $updatedBy = $data['updated_by'] ?? $data['created_by'];
 
+        $existing = $this->getAllBySubmissionId((int)$data['submission_id']);
+        $reopenId = 0;
+        foreach ($existing as $row) {
+            $status = (int)($row['accept_status'] ?? 0);
+            if ($status !== 2) {
+                return [
+                    'status' => false,
+                    'error' => 409,
+                    'message' => 'Refund submission already exists',
+                ];
+            }
+            $reopenId = (int)$row['id'];
+        }
+        if ($reopenId > 0) {
+            return $this->reopenRejected($reopenId, $data, $now, (int)$updatedBy);
+        }
+
         $sql = "INSERT INTO {$this->table} (
                     submission_id,
                     submission_text,
@@ -288,6 +341,64 @@ class RevoRefundSubmission extends Model
         }
     }
 
+    /**
+     * Turn a rejected refund back into a new pending request.
+     */
+    private function reopenRejected(int $refundId, array $data, string $now, int $updatedBy): array
+    {
+        $sql = "UPDATE {$this->table}
+                SET submission_text = :submission_text,
+                    accept_status = 0,
+                    accept_reject_remark = '',
+                    accept_reject_screenshot = '',
+                    updated_on = :updated_on,
+                    updated_by = :updated_by,
+                    created_on = :created_on
+                WHERE id = :id AND accept_status = 2";
+
+        try {
+            $stmt = $this->getDb()->prepare($sql);
+            $stmt->bindValue(':submission_text', (string)$data['submission'], PDO::PARAM_STR);
+            $stmt->bindValue(':updated_on', $now, PDO::PARAM_STR);
+            $stmt->bindValue(':updated_by', $updatedBy, PDO::PARAM_INT);
+            $stmt->bindValue(':created_on', $now, PDO::PARAM_STR);
+            $stmt->bindValue(':id', $refundId, PDO::PARAM_INT);
+            $stmt->execute();
+
+            if ($stmt->rowCount() < 1) {
+                return [
+                    'status' => false,
+                    'error' => 409,
+                    'message' => 'Refund submission already exists',
+                ];
+            }
+
+            $this->syncRefundToGoogleSheet(
+                $refundId,
+                (int)$data['submission_id'],
+                (string)$data['submission'],
+                (int)$data['user_id'],
+                $now
+            );
+
+            return [
+                'status' => true,
+                'error' => 201,
+                'id' => $refundId,
+            ];
+        } catch (PDOException $e) {
+            return [
+                'status' => false,
+                'error' => 500,
+                'message' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * New refund (Pending): if the submission row has empty Refund Status, fill it there.
+     * Otherwise update an existing Pending row, or append only when neither exists.
+     */
     private function syncRefundToGoogleSheet(
         int $refundId,
         int $parentSubmissionId,
@@ -296,70 +407,286 @@ class RevoRefundSubmission extends Model
         string $createdOn
     ): void {
         try {
-            $sheets = new GoogleSheetsService();
+            $extraFields = [
+                'Refund Status' => 'Pending',
+                'Refund Remark' => '',
+                'Refund Created On' => $createdOn,
+                'Logged On' => $createdOn,
+            ];
+            foreach ($this->refundFieldColumns($parentSubmissionId, $submissionJson) as $label => $value) {
+                $extraFields[$label] = $value;
+            }
+            foreach ($this->sheetExtraColumns($parentSubmissionId, $userId) as $label => $value) {
+                $extraFields[$label] = $value;
+            }
 
-            $parentSql = "SELECT s.form_id, f.product_id, p.googlesheet_url
-                          FROM revo_form_submission AS s
-                          LEFT JOIN revo_forms AS f ON f.id = s.form_id
-                          LEFT JOIN revo_products AS p ON p.id = f.product_id
-                          WHERE s.id = :id
-                          LIMIT 1";
-            $parentStmt = $this->getDb()->prepare($parentSql);
-            $parentStmt->bindValue(':id', $parentSubmissionId, PDO::PARAM_INT);
-            $parentStmt->execute();
-            $parent = $parentStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            (new RevoFormSubmission($this->getDb()))->appendSheetLog(
+                $parentSubmissionId,
+                $extraFields,
+                'fill_empty'
+            );
+        } catch (\Throwable $e) {
+            error_log('Google Sheet refund sync failed: ' . $e->getMessage());
+        }
+    }
 
-            $sheetUrl = trim((string)($parent['googlesheet_url'] ?? ''));
-            if ($sheetUrl === '' || !$sheets->isEnabled($sheetUrl)) {
+    /**
+     * After accept/reject, update that submission's Pending sheet row in place.
+     *
+     * @param array<string,mixed> $refundRow
+     */
+    public function syncRefundDecisionToGoogleSheet(int $parentSubmissionId, array $refundRow): void
+    {
+        try {
+            $status = (int)($refundRow['accept_status'] ?? 0);
+            if ($status !== 1 && $status !== 2) {
                 return;
             }
 
-            $productId = (int)($parent['product_id'] ?? 0);
-            $form = null;
-            if ($productId > 0) {
-                $formSql = "SELECT id, form_name, form_json FROM revo_forms
-                            WHERE product_id = :product_id AND form_type = 2
-                            LIMIT 1";
-                $formStmt = $this->getDb()->prepare($formSql);
-                $formStmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
-                $formStmt->execute();
-                $form = $formStmt->fetch(PDO::FETCH_ASSOC) ?: null;
-            }
+            $statusLabel = $status === 1 ? 'Accepted' : 'Rejected';
 
-            $heads = $sheets->fieldHeadsFromFormJson((string)($form['form_json'] ?? '[]'));
-            $submissionData = json_decode($submissionJson, true);
-            if (!is_array($submissionData)) {
-                $submissionData = [];
-            }
-
-            $fieldValues = [];
-            foreach ($heads as $head) {
-                $fieldId = $head['id'];
-                $fieldValue = $submissionData[$fieldId] ?? null;
-                $fieldValues[$head['label']] = $sheets->valueFromSubmissionField($fieldValue);
-            }
-            if (empty($heads)) {
-                foreach ($submissionData as $fieldId => $fieldData) {
-                    $label = is_array($fieldData)
-                        ? (string)($fieldData['label'] ?? $fieldId)
-                        : (string)$fieldId;
-                    $fieldValues[$label !== '' ? $label : (string)$fieldId] = $sheets->valueFromSubmissionField($fieldData);
+            $screenshot = trim((string)($refundRow['accept_reject_screenshot'] ?? ''));
+            $screenshotUrl = '';
+            if ($screenshot !== '') {
+                if (preg_match('#^https?://#i', $screenshot)) {
+                    $screenshotUrl = $screenshot;
+                } else {
+                    $screenshotUrl = rtrim(UPLOAD_URL, '/') . '/refunds/' . ltrim($screenshot, '/');
                 }
             }
 
-            $encodedFormId = $sheets->encodeFormId($parentSubmissionId);
-            $sheets->updateRefundByEncodedFormId(
-                $encodedFormId,
-                $fieldValues,
-                [
-                    'refund_status' => 'Pending',
-                    'refund_created_on' => $createdOn,
-                ],
-                $sheetUrl
+            $extraFields = [
+                'Refund Status' => $statusLabel,
+                'Refund Remark' => (string)($refundRow['accept_reject_remark'] ?? ''),
+                'Logged On' => date('Y-m-d H:i:s'),
+            ];
+            if ($screenshotUrl !== '') {
+                $extraFields['Refund Screenshot'] = $screenshotUrl;
+            }
+            foreach ($this->refundFieldColumns(
+                $parentSubmissionId,
+                (string)($refundRow['submission_text'] ?? $refundRow['submission'] ?? '')
+            ) as $label => $value) {
+                $extraFields[$label] = $value;
+            }
+            foreach ($this->sheetExtraColumns($parentSubmissionId, (int)($refundRow['user_id'] ?? 0)) as $label => $value) {
+                $extraFields[$label] = $value;
+            }
+
+            (new RevoFormSubmission($this->getDb()))->appendSheetLog(
+                $parentSubmissionId,
+                $extraFields,
+                'replace_pending'
             );
         } catch (\Throwable $e) {
-            // Keep refund submit successful even if Sheets fails.
+            error_log('Google Sheet refund decision sync failed: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Update refund/bank columns on every sheet that holds this submission row.
+     *
+     * @param array<string,string> $refundFields
+     * @param array<string,mixed> $meta
+     */
+    private function updateSubmissionSheetRow(
+        int $parentSubmissionId,
+        array $refundFields,
+        array $meta
+    ): void {
+        $sheets = new GoogleSheetsService();
+        $formModel = new RevoFormSubmission($this->getDb());
+        $encodedFormId = $sheets->encodeFormId($parentSubmissionId);
+
+        foreach ($formModel->googleSheetUrlsForSubmission($parentSubmissionId) as $sheetUrl) {
+            if (!$sheets->isEnabled($sheetUrl)) {
+                continue;
+            }
+            $this->writeSheetRow($sheets, $encodedFormId, $refundFields, $meta, $sheetUrl);
+        }
+    }
+
+    /**
+     * @return array<string,string>
+     */
+    private function refundFieldColumns(int $parentSubmissionId, string $submissionJson): array
+    {
+        $sheets = new GoogleSheetsService();
+        $parentSql = "SELECT f.product_id
+                      FROM revo_form_submission AS s
+                      LEFT JOIN revo_forms AS f ON f.id = s.form_id
+                      WHERE s.id = :id
+                      LIMIT 1";
+        $parentStmt = $this->getDb()->prepare($parentSql);
+        $parentStmt->bindValue(':id', $parentSubmissionId, PDO::PARAM_INT);
+        $parentStmt->execute();
+        $parent = $parentStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $productId = (int)($parent['product_id'] ?? 0);
+        if ($productId <= 0) {
+            return [];
+        }
+
+        $formStmt = $this->getDb()->prepare(
+            "SELECT form_json FROM revo_forms WHERE product_id = :product_id AND form_type = 2 LIMIT 1"
+        );
+        $formStmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        $formStmt->execute();
+        $form = $formStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        $submissionData = json_decode($submissionJson, true);
+        if (!is_array($submissionData)) {
+            $submissionData = [];
+        }
+
+        $fieldValues = [];
+        foreach ($sheets->fieldHeadsFromFormJson((string)($form['form_json'] ?? '[]')) as $head) {
+            $fieldValues['Refund: ' . $head['label']] = $sheets->valueFromSubmissionField($submissionData[$head['id']] ?? null);
+        }
+        return $fieldValues;
+    }
+
+    /**
+     * Rewrite primary bank/UPI columns on every sheet row for this user's submissions.
+     */
+    public function syncBankColumnsForUser(int $userId): void
+    {
+        if ($userId <= 0) {
+            return;
+        }
+
+        try {
+            $sheets = new GoogleSheetsService();
+            $sql = "SELECT s.id
+                    FROM revo_form_submission AS s
+                    INNER JOIN revo_forms AS f ON f.id = s.form_id AND f.form_type = 1
+                    WHERE s.user_id = :user_id";
+            $stmt = $this->getDb()->prepare($sql);
+            $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+            $stmt->execute();
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $bankColumns = $this->defaultBankColumns($userId);
+            $formModel = new RevoFormSubmission($this->getDb());
+
+            foreach ($rows as $row) {
+                $submissionId = (int)$row['id'];
+                foreach ($formModel->googleSheetUrlsForSubmission($submissionId) as $sheetUrl) {
+                    if (!$sheets->isEnabled($sheetUrl)) {
+                        continue;
+                    }
+                    $this->writeSheetRow(
+                        $sheets,
+                        $sheets->encodeFormId($submissionId),
+                        [],
+                        ['columns' => array_merge($bankColumns, $formModel->promoterColumns($submissionId))],
+                        $sheetUrl
+                    );
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('Google Sheet bank sync failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
+     * @param array<string,string> $fieldValues
+     * @param array<string,mixed> $meta
+     */
+    private function writeSheetRow(
+        GoogleSheetsService $sheets,
+        string $encodedFormId,
+        array $fieldValues,
+        array $meta,
+        string $sheetUrl
+    ): void {
+        $result = $sheets->updateRefundByEncodedFormId($encodedFormId, $fieldValues, $meta, $sheetUrl);
+        if (empty($result['status'])) {
+            error_log('Google Sheet update failed: ' . ($result['message'] ?? 'unknown error'));
+        }
+    }
+
+    /**
+     * Bank columns plus the company or mediator who promoted the submission.
+     *
+     * @return array<string,string>
+     */
+    private function sheetExtraColumns(int $submissionId, int $userId): array
+    {
+        return array_merge(
+            $this->defaultBankColumns($userId),
+            (new RevoFormSubmission($this->getDb()))->promoterColumns($submissionId)
+        );
+    }
+
+    /**
+     * Default payout details for the user.
+     * Bank account and UPI are stored as separate rows, so the primary UPI
+     * must not hide the user's saved bank account.
+     *
+     * @return array<string,string>
+     */
+    public function defaultBankColumns(int $userId): array
+    {
+        $empty = [
+            'Bank Name' => '',
+            'Bank Account No' => '',
+            'Bank Holder Name' => '',
+            'Bank IFSC' => '',
+            'UPI' => '',
+            'UPI Display Name' => '',
+        ];
+        if ($userId <= 0) {
+            return $empty;
+        }
+
+        $rows = (new RevoUserBank($this->getDb()))->getAllByUserId($userId);
+        if (!$rows) {
+            return $empty;
+        }
+
+        $bank = $this->preferredPayoutRow($rows, 'revo_back_account_no');
+        $upi = $this->preferredPayoutRow($rows, 'revo_user_upi');
+
+        return [
+            'Bank Name' => (string)($bank['revo_user_bank_name'] ?? ''),
+            'Bank Account No' => $this->sheetText((string)($bank['revo_back_account_no'] ?? '')),
+            'Bank Holder Name' => (string)($bank['revo_bank_holder_name'] ?? ''),
+            'Bank IFSC' => (string)($bank['revo_bank_ifsc'] ?? ''),
+            'UPI' => (string)($upi['revo_user_upi'] ?? ''),
+            'UPI Display Name' => (string)($upi['revo_upi_display_name'] ?? ''),
+        ];
+    }
+
+    /**
+     * Prefer the primary row that actually has this field, then any other row that has it.
+     *
+     * @param list<array<string,mixed>> $rows
+     * @return array<string,mixed>
+     */
+    private function preferredPayoutRow(array $rows, string $field): array
+    {
+        $fallback = [];
+        foreach ($rows as $row) {
+            if (trim((string)($row[$field] ?? '')) === '') {
+                continue;
+            }
+            if ((int)($row['is_primary'] ?? 0) === 1) {
+                return $row;
+            }
+            if (!$fallback) {
+                $fallback = $row;
+            }
+        }
+        return $fallback;
+    }
+
+    /** Keep long account numbers as text so Sheets does not rewrite them. */
+    private function sheetText(string $value): string
+    {
+        $value = trim($value);
+        if ($value !== '' && preg_match('/^\d+$/', $value) && $value[0] !== "'") {
+            return "'" . $value;
+        }
+        return $value;
     }
 
     public function update(int $id, array $data): bool
@@ -411,14 +738,15 @@ class RevoRefundSubmission extends Model
 
     /**
      * All refund submissions for one company.
-     * expected_price = product form order amount − product form less.
+     * Refund amount (expected_price) = product amount − less.
      */
     public function getCompanyRefundsPaginated(
         int $companyId,
         int $page = 1,
         int $perPage = 10,
         string $status = 'all',
-        string $search = ''
+        string $search = '',
+        int $productId = 0
     ): array {
         $page = max(1, $page);
         $perPage = max(1, min(100, $perPage));
@@ -433,6 +761,7 @@ class RevoRefundSubmission extends Model
             $status = 'all';
         }
 
+        $productClause = $productId > 0 ? ' AND p.id = :product_id' : '';
         $fromWhere = "FROM {$this->table} AS rs
             INNER JOIN revo_form_submission AS s ON s.id = rs.submission_id
             INNER JOIN revo_forms AS f ON f.id = s.form_id AND f.form_type = 1
@@ -440,7 +769,7 @@ class RevoRefundSubmission extends Model
             LEFT JOIN revo_brands AS b ON b.id = p.brand_id
             INNER JOIN revo_company AS c ON c.id = p.company_id
             INNER JOIN revo_users AS u ON u.revo_user_id = s.user_id
-            WHERE p.company_id = :company_id";
+            WHERE p.company_id = :company_id{$productClause}";
 
         $summaryStmt = $this->getDb()->prepare(
             "SELECT
@@ -451,6 +780,9 @@ class RevoRefundSubmission extends Model
             {$fromWhere}"
         );
         $summaryStmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        if ($productId > 0) {
+            $summaryStmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        }
         $summaryStmt->execute();
         $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
@@ -467,6 +799,9 @@ class RevoRefundSubmission extends Model
         $filteredWhere = $fromWhere . $statusClause . $searchClause;
         $countStmt = $this->getDb()->prepare("SELECT COUNT(*) AS total {$filteredWhere}");
         $countStmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        if ($productId > 0) {
+            $countStmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        }
         if ($search !== '') {
             $like = '%' . $search . '%';
             $countStmt->bindValue(':q_id', $like, PDO::PARAM_STR);
@@ -507,6 +842,9 @@ class RevoRefundSubmission extends Model
 
         $stmt = $this->getDb()->prepare($sql);
         $stmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        if ($productId > 0) {
+            $stmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        }
         if ($search !== '') {
             $like = '%' . $search . '%';
             $stmt->bindValue(':q_id', $like, PDO::PARAM_STR);
@@ -559,7 +897,8 @@ class RevoRefundSubmission extends Model
 
         $row['product_price'] = $price;
         $row['less'] = $less;
-        $row['expected_price'] = ($price !== null && $less !== null) ? round($price - $less, 2) : null;
+        // Analytics/refund value: product amount − less (missing less treated as 0).
+        $row['expected_price'] = $price !== null ? round($price - ($less ?? 0), 2) : null;
         $row['review_link'] = $this->matchAnswer($refund, [], static function (string $label): bool {
             return str_contains($label, 'review link');
         });

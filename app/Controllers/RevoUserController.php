@@ -9,9 +9,24 @@ class RevoUserController extends Controller
     /**
      * GET /admin/users - list users with pagination (20 per page).
      * Optional query: page (int, default 1).
+     * Super-admin only.
      */
     public function index()
     {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $auth = $this->requireAuth();
+        if (!$auth) {
+            return;
+        }
+        if ((int)($auth['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to list users.', 403);
+            return;
+        }
+
         $page = isset($_GET['page']) ? (int)$_GET['page'] : 1;
         $page = max(1, $page);
 
@@ -227,6 +242,160 @@ class RevoUserController extends Controller
             $this->error('Image is required', 400);
             return;
         }
+    }
+
+    /**
+     * GET /user/profile — profile for the logged-in user.
+     */
+    public function profile()
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $auth = $this->requireAuth();
+        if (!$auth) {
+            return;
+        }
+        if ((int)($auth['role'] ?? 0) !== 4) {
+            $this->error('Profile is available on a user account.', 403);
+            return;
+        }
+
+        $userModel = $this->model('RevoUser');
+        $row = $userModel->getById((int)$auth['sub']);
+        if (!$row) {
+            $this->error('User not found', 404);
+            return;
+        }
+
+        $this->success($this->presentProfile($row), 'Profile retrieved successfully');
+    }
+
+    /**
+     * POST /user/profile/update — save the logged-in user's profile.
+     */
+    public function updateProfile()
+    {
+        if ($this->getMethod() !== 'POST') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $auth = $this->requireAuth();
+        if (!$auth) {
+            return;
+        }
+        if ((int)($auth['role'] ?? 0) !== 4) {
+            $this->error('Profile is available on a user account.', 403);
+            return;
+        }
+
+        $data = $_POST;
+        if (!is_array($data) || $data === []) {
+            $data = $this->getRequestBody();
+        }
+        if (!is_array($data)) {
+            $data = [];
+        }
+
+        $name = trim((string)($data['name'] ?? ''));
+        $email = strtolower(trim((string)($data['email'] ?? '')));
+        $phone = trim((string)($data['phone'] ?? ''));
+        if (strlen($name) < 2) {
+            $this->error('Name must be at least 2 characters.', 400);
+            return;
+        }
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $this->error('Enter a valid email address.', 400);
+            return;
+        }
+        if ($phone === '' || strlen($phone) > 15) {
+            $this->error('Enter a phone number up to 15 characters.', 400);
+            return;
+        }
+
+        $userId = (int)$auth['sub'];
+        $userModel = $this->model('RevoUser');
+        $byEmail = $userModel->getByEmail($email);
+        if ($byEmail && (int)($byEmail['revo_user_id'] ?? 0) !== $userId) {
+            $this->error('This email is already used by another account.', 409);
+            return;
+        }
+        $byPhone = $userModel->getByPhone($phone);
+        if ($byPhone && (int)($byPhone['revo_user_id'] ?? 0) !== $userId) {
+            $this->error('This phone number is already used by another account.', 409);
+            return;
+        }
+
+        $payload = [
+            'revo_user_name' => $name,
+            'revo_user_email' => $email,
+            'revo_user_phone' => $phone,
+            'revo_user_organization' => mb_substr(trim((string)($data['organization'] ?? '')), 0, 100),
+            'revo_user_location' => mb_substr(trim((string)($data['location'] ?? '')), 0, 100),
+            'revo_user_bio' => mb_substr(trim((string)($data['bio'] ?? '')), 0, 300),
+            'revo_user_interests' => $this->profileInterests($data['interests'] ?? ''),
+            'updated_by' => $userId,
+        ];
+
+        if (!empty($_FILES['photo']) && ($_FILES['photo']['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_NO_FILE) {
+            $uploadResult = handlePhotoUpload($_FILES['photo'], USER_UPLOAD_DIR);
+            if (!$uploadResult['success']) {
+                $this->error($uploadResult['message'], $uploadResult['code'] ?? 400);
+                return;
+            }
+            $payload['revo_user_photo'] = $uploadResult['filename'];
+        } elseif ((string)($data['remove_photo'] ?? '') === '1') {
+            $payload['revo_user_photo'] = '';
+        }
+
+        $updated = $userModel->update($userId, $payload);
+        if (!$updated) {
+            $this->error('Failed to update profile', 500);
+            return;
+        }
+
+        $row = $userModel->getById($userId);
+        $this->success($row ? $this->presentProfile($row) : null, 'Profile updated successfully');
+    }
+
+    private function profileInterests($value): string
+    {
+        $allowed = ['Audio', 'Wearables', 'Accessories', 'Beauty', 'Fashion', 'Home'];
+        $parts = is_array($value) ? $value : explode(',', (string)$value);
+        $picked = [];
+        foreach ($parts as $part) {
+            $part = trim((string)$part);
+            foreach ($allowed as $item) {
+                if (strcasecmp($part, $item) === 0 && !in_array($item, $picked, true)) {
+                    $picked[] = $item;
+                }
+            }
+        }
+        return implode(',', $picked);
+    }
+
+    private function presentProfile(array $row): array
+    {
+        $photo = basename(trim((string)($row['revo_user_photo'] ?? '')));
+        $interests = array_values(array_filter(array_map('trim', explode(',', (string)($row['revo_user_interests'] ?? '')))));
+        return [
+            'id' => (int)($row['revo_user_id'] ?? 0),
+            'name' => (string)($row['revo_user_name'] ?? ''),
+            'email' => (string)($row['revo_user_email'] ?? ''),
+            'phone' => (string)($row['revo_user_phone'] ?? ''),
+            'organization' => (string)($row['revo_user_organization'] ?? ''),
+            'location' => (string)($row['revo_user_location'] ?? ''),
+            'bio' => (string)($row['revo_user_bio'] ?? ''),
+            'interests' => $interests,
+            'photo' => $photo,
+            'photo_url' => $photo !== '' ? BASE_URL . 'uploads/users/' . $photo : '',
+            'created_source' => (string)($row['revo_user_created_source'] ?? ''),
+            'created_on' => (string)($row['created_on'] ?? ''),
+            'updated_on' => (string)($row['updated_on'] ?? ''),
+        ];
     }
 }
 

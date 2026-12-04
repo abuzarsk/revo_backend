@@ -69,6 +69,7 @@ class RevoRefundSubmissionController extends Controller
                 'accept_reject_screenshot' => '',
                 'created_by' => $data['created_by'],
             ];
+            $this->model('RevoNotification')->onRefundRequest((int)$data['submission_id']);
             $this->success($response, 'Refund submission created successfully', 201);
         } elseif ($result['error'] === 400) {
             $this->error($result['message'] ?? 'Invalid data for refund submission', 400);
@@ -200,17 +201,17 @@ class RevoRefundSubmissionController extends Controller
                 $this->error($uploadResult['message'], $uploadResult['code'] ?? 400);
                 return;
             }
-        }else if($data['accept_status'] === 1){
-            $this->error('Screenshot is required', 400);
-            return; 
-        }else if($data['accept_status'] === 2){
-            $photoFilename = "";
         }
 
 
 
+        $formSubmissionId = isset($data['form_submission_id']) ? (int)$data['form_submission_id'] : $id;
+        if (!$this->assertCanReviewRefund($user, $formSubmissionId)) {
+            return;
+        }
+
         $refundModel = $this->model('RevoRefundSubmission');
-        $existing = $refundModel->getAllBySubmissionId($id);
+        $existing = $refundModel->getAllBySubmissionId($formSubmissionId);
         if (!$existing) {
             $this->error('Refund submission not found', 404);
             return;
@@ -224,13 +225,66 @@ class RevoRefundSubmissionController extends Controller
         ];
 
 
-        $updated = $refundModel->update($id, $updateData);
+        $updated = $refundModel->update($formSubmissionId, $updateData);
         if ($updated) {
-            $updatedRow = $refundModel->getAllBySubmissionId($id);
+            $updatedRow = $refundModel->getAllBySubmissionId($formSubmissionId);
+            $latest = $updatedRow[count($updatedRow) - 1] ?? null;
+            if (is_array($latest)) {
+                $refundModel->syncRefundDecisionToGoogleSheet($formSubmissionId, $latest);
+            }
+            $this->model('RevoNotification')->onRefundDecision($formSubmissionId, (int)$data['accept_status']);
             $this->success($updatedRow, 'Refund submission status updated successfully');
         } else {
             $this->error('Failed to update refund submission status', 500);
         }
+    }
+
+    /**
+     * Company: any refund on their product.
+     * Mediator: only refunds on their own actively promoted product.
+     */
+    private function assertCanReviewRefund(array $user, int $formSubmissionId): bool
+    {
+        $context = $this->model('RevoRefundSubmission')->getReviewContextBySubmissionId($formSubmissionId);
+        if (!$context) {
+            $this->error('Form submission not found', 404);
+            return false;
+        }
+
+        $role = (int)$user['role'];
+        if ($role === 2) {
+            $company = $this->model('RevoCompany')->getByUserId((int)$user['sub']);
+            $companyId = (int)($company['company'] ?? 0);
+            // Company may only decide refunds for their own promote — not mediator promotes.
+            if (
+                $companyId <= 0
+                || $companyId !== (int)$context['product_company_id']
+                || (int)$context['promote_company_id'] <= 0
+                || (int)$context['promote_mediator_id'] > 0
+            ) {
+                $this->error('Only the mediator who promoted this product can accept or reject its refunds.', 401);
+                return false;
+            }
+            return true;
+        }
+
+        if ($role === 3) {
+            $mediator = $this->model('RevoMediator')->getByUserId((int)$user['sub']);
+            $mediatorId = (int)($mediator['id'] ?? 0);
+            if (
+                $mediatorId <= 0
+                || (int)$context['promote_mediator_id'] !== $mediatorId
+                || (int)$context['promote_company_id'] !== -1
+                || (int)$context['promote_status'] !== 1
+            ) {
+                $this->error('Only the mediator who promoted this product can accept or reject its refunds.', 401);
+                return false;
+            }
+            return true;
+        }
+
+        $this->error('You are not authorized to update refund submission status.', 401);
+        return false;
     }
 
     /**

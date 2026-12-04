@@ -20,11 +20,18 @@ class GoogleSheetsService
         'User Email',
         'User Phone',
         'Created On',
+        'Promoted By',
+        'Promoter Type',
+        'Product Price',
+        'Less',
+        'Expected Refund Amount',
     ];
 
     private const REMOVED_HEADERS = [
         'Submission ID',
         'Type',
+        'Expected price',
+        'Expected Price',
     ];
 
     public function isEnabled(?string $sheetUrlOrId = null): bool
@@ -38,12 +45,12 @@ class GoogleSheetsService
             return false;
         }
 
-        // Require a product googlesheet_url (or explicit id). No global fallback sheet.
+        // Require a promoted-product googlesheet_url (or explicit id). No global fallback sheet.
         return $this->resolveSpreadsheetId($sheetUrlOrId) !== '';
     }
 
     /**
-     * Resolve spreadsheet id from a product googlesheet_url or raw id only.
+     * Resolve spreadsheet id from a promoted-product googlesheet_url or raw id only.
      * Empty/invalid URL → no sheet write.
      */
     public function resolveSpreadsheetId(?string $sheetUrlOrId = null): string
@@ -145,7 +152,7 @@ class GoogleSheetsService
      *
      * @param array<string,mixed> $meta
      * @param array<string,string> $fieldValues label => value
-     * @param string|null $sheetUrlOrId product googlesheet_url or spreadsheet id
+     * @param string|null $sheetUrlOrId promoted-product googlesheet_url or spreadsheet id
      * @return array{status:bool,message?:string,form_id_encoded?:string}
      */
     public function appendSubmission(array $meta, array $fieldValues, ?string $sheetUrlOrId = null): array
@@ -203,11 +210,187 @@ class GoogleSheetsService
     }
 
     /**
+     * Sheet write rules:
+     * - CREATE (append): new form submission; OR when matching rows are only Accepted/Rejected.
+     * - UPDATE: only rows whose Refund Status is empty or Pending.
+     *
+     * New refund (Pending): update empty → Pending; else append (never overwrite Accepted/Rejected).
+     *
+     * @param array<string,mixed> $meta
+     * @param array<string,string> $fieldValues
+     * @return array{status:bool,message?:string,row?:int,replaced?:bool}
+     */
+    public function fillEmptyRefundStatusOrAppend(array $meta, array $fieldValues, ?string $sheetUrlOrId = null): array
+    {
+        return $this->writeRefundRowForSubmission($meta, $fieldValues, $sheetUrlOrId, ['empty', 'pending']);
+    }
+
+    /**
+     * Accept/reject: update Pending first, then empty. If only Accepted/Rejected exists, append.
+     *
+     * @param array<string,mixed> $meta
+     * @param array<string,string> $fieldValues
+     * @return array{status:bool,message?:string,row?:int,replaced?:bool}
+     */
+    public function replacePendingSubmission(array $meta, array $fieldValues, ?string $sheetUrlOrId = null): array
+    {
+        return $this->writeRefundRowForSubmission($meta, $fieldValues, $sheetUrlOrId, ['pending', 'empty']);
+    }
+
+    /**
+     * Find a Form ID row matching preferred refund statuses (in order), update it, or append.
+     *
+     * @param array<string,mixed> $meta
+     * @param array<string,string> $fieldValues
+     * @param list<'empty'|'pending'> $preferStatuses
+     * @return array{status:bool,message?:string,row?:int,replaced?:bool}
+     */
+    private function writeRefundRowForSubmission(
+        array $meta,
+        array $fieldValues,
+        ?string $sheetUrlOrId,
+        array $preferStatuses
+    ): array {
+        $spreadsheetId = $this->resolveSpreadsheetId($sheetUrlOrId);
+        if (!$this->isEnabled($sheetUrlOrId)) {
+            return [
+                'status' => false,
+                'message' => $spreadsheetId === ''
+                    ? 'Product Google Sheet URL is missing or invalid'
+                    : 'Google Sheets is not configured',
+            ];
+        }
+
+        try {
+            $sheets = new Sheets($this->makeClient());
+            $rangePrefix = $this->sheetRangePrefix();
+            $submissionId = (int)($meta['submission_id'] ?? 0);
+            $encodedFormId = $submissionId > 0 ? $this->encodeFormId($submissionId) : '';
+            $meta['form_id_encoded'] = $encodedFormId;
+
+            $all = $sheets->spreadsheets_values->get($spreadsheetId, $rangePrefix . 'A:ZZ');
+            $values = $all->getValues() ?: [];
+            $existingHeaders = [];
+            if (!empty($values[0]) && is_array($values[0])) {
+                $existingHeaders = array_map(static fn($v) => trim((string)$v), $values[0]);
+            }
+
+            $headers = $this->normalizeHeaders($existingHeaders, array_keys($fieldValues));
+            $row = [];
+            foreach ($headers as $header) {
+                $row[] = $this->cellForHeader($header, $meta, $fieldValues);
+            }
+
+            $targetRow = $this->findRefundTargetRow($values, $existingHeaders, $encodedFormId, $preferStatuses);
+
+            $this->writeHeaderRow($sheets, $spreadsheetId, $rangePrefix, $headers);
+
+            if ($targetRow < 0) {
+                $body = new ValueRange(['values' => [$row]]);
+                $sheets->spreadsheets_values->append(
+                    $spreadsheetId,
+                    $rangePrefix . 'A:ZZ',
+                    $body,
+                    [
+                        'valueInputOption' => 'USER_ENTERED',
+                        'insertDataOption' => 'INSERT_ROWS',
+                    ]
+                );
+                return ['status' => true, 'replaced' => false];
+            }
+
+            $sheetRowNumber = $targetRow + 1;
+            $endCol = $this->columnLetter(count($headers));
+            $body = new ValueRange(['values' => [$row]]);
+            $sheets->spreadsheets_values->update(
+                $spreadsheetId,
+                $rangePrefix . 'A' . $sheetRowNumber . ':' . $endCol . $sheetRowNumber,
+                $body,
+                ['valueInputOption' => 'USER_ENTERED']
+            );
+
+            return [
+                'status' => true,
+                'row' => $sheetRowNumber,
+                'replaced' => true,
+            ];
+        } catch (Throwable $e) {
+            return [
+                'status' => false,
+                'message' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * Only empty / Pending rows are updatable. Accepted / Rejected rows are never matched.
+     *
+     * @param list<array<int,mixed>> $values
+     * @param list<string> $headers sheet header row aligned with $values columns
+     * @param list<'empty'|'pending'> $preferStatuses
+     */
+    private function findRefundTargetRow(
+        array $values,
+        array $headers,
+        string $encodedFormId,
+        array $preferStatuses
+    ): int {
+        if ($encodedFormId === '') {
+            return -1;
+        }
+
+        $formIdCol = $this->headerIndex($headers, self::FORM_ID_HEADER);
+        if ($formIdCol < 0) {
+            return -1;
+        }
+
+        $statusCol = $this->headerIndex($headers, 'Refund Status');
+
+        foreach ($preferStatuses as $prefer) {
+            // Empty: earliest matching row (original submission).
+            if ($prefer === 'empty') {
+                for ($i = 1, $n = count($values); $i < $n; $i++) {
+                    $idCell = isset($values[$i][$formIdCol]) ? trim((string)$values[$i][$formIdCol]) : '';
+                    if ($idCell === '' || !$this->sameSheetId($encodedFormId, $idCell)) {
+                        continue;
+                    }
+                    // No Refund Status column yet ⇒ treat as empty.
+                    if ($statusCol < 0) {
+                        return $i;
+                    }
+                    $statusCell = isset($values[$i][$statusCol]) ? trim((string)$values[$i][$statusCol]) : '';
+                    if ($statusCell === '') {
+                        return $i;
+                    }
+                }
+                continue;
+            }
+
+            // Pending: latest matching updatable row.
+            if ($prefer === 'pending' && $statusCol >= 0) {
+                for ($i = count($values) - 1; $i >= 1; $i--) {
+                    $idCell = isset($values[$i][$formIdCol]) ? trim((string)$values[$i][$formIdCol]) : '';
+                    $statusCell = isset($values[$i][$statusCol]) ? trim((string)$values[$i][$statusCol]) : '';
+                    if (
+                        $idCell !== ''
+                        && $this->sameSheetId($encodedFormId, $idCell)
+                        && strcasecmp($statusCell, 'Pending') === 0
+                    ) {
+                        return $i;
+                    }
+                }
+            }
+        }
+
+        return -1;
+    }
+
+    /**
      * Find the form submission row by encoded Form ID and write refund columns onto it.
      *
      * @param array<string,string> $refundFieldValues label => value (will be prefixed with "Refund: ")
      * @param array<string,mixed> $refundMeta optional Refund Status / Refund Created On
-     * @param string|null $sheetUrlOrId product googlesheet_url or spreadsheet id
+     * @param string|null $sheetUrlOrId promoted-product googlesheet_url or spreadsheet id
      * @return array{status:bool,message?:string,row?:int}
      */
     public function updateRefundByEncodedFormId(
@@ -253,8 +436,23 @@ class GoogleSheetsService
             if (!empty($refundMeta['refund_status'])) {
                 $prefixedRefundValues['Refund Status'] = (string)$refundMeta['refund_status'];
             }
+            if (array_key_exists('refund_remark', $refundMeta)) {
+                $prefixedRefundValues['Refund Remark'] = (string)$refundMeta['refund_remark'];
+            }
+            if (array_key_exists('refund_screenshot', $refundMeta)) {
+                $prefixedRefundValues['Refund Screenshot'] = (string)$refundMeta['refund_screenshot'];
+            }
             if (!empty($refundMeta['refund_created_on'])) {
                 $prefixedRefundValues['Refund Created On'] = (string)$refundMeta['refund_created_on'];
+            }
+            if (!empty($refundMeta['columns']) && is_array($refundMeta['columns'])) {
+                foreach ($refundMeta['columns'] as $label => $value) {
+                    $label = trim((string)$label);
+                    if ($label === '') {
+                        continue;
+                    }
+                    $prefixedRefundValues[$label] = (string)$value;
+                }
             }
 
             $all = $sheets->spreadsheets_values->get($spreadsheetId, $rangePrefix . 'A:ZZ');
@@ -271,7 +469,8 @@ class GoogleSheetsService
                 array_keys($prefixedRefundValues)
             );
 
-            $formIdCol = $this->headerIndex($headers, self::FORM_ID_HEADER);
+            $oldHeaders = array_map(static fn($v) => trim((string)$v), $values[0] ?? []);
+            $formIdCol = $this->headerIndex($oldHeaders, self::FORM_ID_HEADER);
             if ($formIdCol < 0) {
                 return [
                     'status' => false,
@@ -279,24 +478,22 @@ class GoogleSheetsService
                 ];
             }
 
-            $rowIndex = -1; // 0-based in $values
-            for ($i = 1, $n = count($values); $i < $n; $i++) {
-                $cell = isset($values[$i][$formIdCol]) ? trim((string)$values[$i][$formIdCol]) : '';
-                if ($cell !== '' && hash_equals($encodedFormId, $cell)) {
-                    $rowIndex = $i;
-                    break;
-                }
-            }
+            // Update only empty / Pending rows — never Accepted / Rejected.
+            $rowIndex = $this->findRefundTargetRow(
+                $values,
+                $oldHeaders,
+                $encodedFormId,
+                ['pending', 'empty']
+            );
 
             if ($rowIndex < 0) {
                 return [
                     'status' => false,
-                    'message' => 'No Google Sheet row found for Form ID ' . $encodedFormId,
+                    'message' => 'No updatable Google Sheet row (empty/Pending) for Form ID ' . $encodedFormId,
                 ];
             }
 
             // Rebuild existing row mapped to (possibly expanded) headers
-            $oldHeaders = array_map(static fn($v) => trim((string)$v), $values[0] ?? []);
             $oldRow = $values[$rowIndex];
             $existingByHeader = [];
             foreach ($oldHeaders as $col => $header) {
@@ -402,14 +599,22 @@ class GoogleSheetsService
             }
             $headers = $kept;
             foreach (self::META_HEADERS as $metaHeader) {
-                if (!$this->headerExists($headers, $metaHeader)) {
-                    // Keep Form ID as the first column when adding it
-                    if ($metaHeader === self::FORM_ID_HEADER) {
-                        array_unshift($headers, $metaHeader);
-                    } else {
-                        $headers[] = $metaHeader;
-                    }
+                if ($this->headerExists($headers, $metaHeader)) {
+                    continue;
                 }
+                // Keep Form ID as the first column when adding it.
+                if ($metaHeader === self::FORM_ID_HEADER) {
+                    array_unshift($headers, $metaHeader);
+                    continue;
+                }
+                // Keep Product Price → Less → Expected Refund Amount in sequence.
+                $amountHeaders = ['Product Price', 'Less', 'Expected Refund Amount'];
+                if (in_array($metaHeader, $amountHeaders, true)) {
+                    $insertAt = $this->amountHeaderInsertIndex($headers, $metaHeader, $amountHeaders);
+                    array_splice($headers, $insertAt, 0, [$metaHeader]);
+                    continue;
+                }
+                $headers[] = $metaHeader;
             }
         }
 
@@ -451,6 +656,44 @@ class GoogleSheetsService
     }
 
     /**
+     * Insert Product Price / Less / Expected Refund Amount as a contiguous block.
+     *
+     * @param string[] $headers
+     * @param list<string> $amountHeaders
+     */
+    private function amountHeaderInsertIndex(array $headers, string $metaHeader, array $amountHeaders): int
+    {
+        $pos = array_search($metaHeader, $amountHeaders, true);
+        if ($pos === false) {
+            return count($headers);
+        }
+
+        // Prefer after the previous amount header in the sequence.
+        for ($i = $pos - 1; $i >= 0; $i--) {
+            $prevIdx = $this->headerIndex($headers, $amountHeaders[$i]);
+            if ($prevIdx >= 0) {
+                return $prevIdx + 1;
+            }
+        }
+
+        // Else before the next amount header.
+        for ($i = $pos + 1, $n = count($amountHeaders); $i < $n; $i++) {
+            $nextIdx = $this->headerIndex($headers, $amountHeaders[$i]);
+            if ($nextIdx >= 0) {
+                return $nextIdx;
+            }
+        }
+
+        // Else after Promoter Type when present.
+        $promoterIdx = $this->headerIndex($headers, 'Promoter Type');
+        if ($promoterIdx >= 0) {
+            return $promoterIdx + 1;
+        }
+
+        return count($headers);
+    }
+
+    /**
      * @param string[] $headers
      */
     private function headerIndex(array $headers, string $label): int
@@ -466,6 +709,14 @@ class GoogleSheetsService
     /**
      * @param array<string,string> $existingByHeader
      */
+    private function sameSheetId(string $expected, string $actual): bool
+    {
+        if (strlen($expected) !== strlen($actual)) {
+            return false;
+        }
+        return hash_equals($expected, $actual);
+    }
+
     private function findExistingCaseInsensitive(array $existingByHeader, string $header): ?string
     {
         foreach ($existingByHeader as $key => $value) {
@@ -501,6 +752,11 @@ class GoogleSheetsService
             'User Email' => (string)($meta['user_email'] ?? ''),
             'User Phone' => (string)($meta['user_phone'] ?? ''),
             'Created On' => (string)($meta['created_on'] ?? ''),
+            'Promoted By' => (string)($meta['promoted_by'] ?? ''),
+            'Promoter Type' => (string)($meta['promoter_type'] ?? ''),
+            'Product Price' => (string)($meta['product_price'] ?? ''),
+            'Less' => (string)($meta['less'] ?? ''),
+            'Expected Refund Amount' => (string)($meta['expected_refund_amount'] ?? ''),
         ];
 
         foreach ($map as $key => $value) {

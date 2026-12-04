@@ -52,7 +52,7 @@ define('GOOGLE_CLIENT_ID', getenv('GOOGLE_CLIENT_ID') ?: '');
 define('GOOGLE_CLIENT_SECRET', getenv('GOOGLE_CLIENT_SECRET') ?: '');
 define('GOOGLE_REDIRECT_URI', getenv('GOOGLE_REDIRECT_URI') ?: BASE_URL . 'auth/google-callback.php');
 
-// Google Sheets — only writes when product.googlesheet_url is set
+// Google Sheets — only writes when the promoted product googlesheet_url is set
 define('GOOGLE_SHEETS_ENABLED', filter_var(getenv('GOOGLE_SHEETS_ENABLED') ?: 'true', FILTER_VALIDATE_BOOLEAN));
 define('GOOGLE_SERVICE_ACCOUNT_JSON', getenv('GOOGLE_SERVICE_ACCOUNT_JSON') ?: (__DIR__ . '/../storage/service-account.json'));
 define('GOOGLE_SHEETS_TAB_NAME', getenv('GOOGLE_SHEETS_TAB_NAME') ?: 'Sheet1');
@@ -92,7 +92,7 @@ define('JWT_AUDIENCE', 'revo_clients');
 define('JWT_EXPIRES_IN', 3600); // seconds
 
 // Timezone
-date_default_timezone_set('UTC');
+date_default_timezone_set('Asia/Kolkata');
 
 // Session Configuration
 ini_set('session.cookie_httponly', 1);
@@ -136,6 +136,7 @@ define('PRODUCT_UPLOAD_URL', UPLOAD_URL . 'products/');
 define('COMPANY_UPLOAD_DIR', UPLOAD_DIR . 'companies/');
 define('COMPANY_UPLOAD_URL', UPLOAD_URL . 'companies/');
 define('MEDIATOR_UPLOAD_DIR', UPLOAD_DIR . 'mediators/');
+define('USER_UPLOAD_DIR', UPLOAD_DIR . 'users/');
 define('MEDIATOR_UPLOAD_URL', UPLOAD_URL . 'mediators/');
 define('REFUND_UPLOAD_DIR', UPLOAD_DIR . 'refunds/');
 define('EXCEL_UPLOAD_DIR', UPLOAD_DIR . 'excels/');
@@ -182,7 +183,93 @@ define('ALLOWED_IMAGE_TYPES', ['image/jpeg', 'image/jpg', 'image/png', 'image/gi
             return ['success' => false, 'message' => 'Failed to save uploaded file', 'code' => 500];
         }
 
+        if (rtrim($uploadDir, '/') === rtrim(FORM_IMAGE_UPLOAD_DIR, '/')) {
+            compressFormImage($filepath, $mimeType);
+        }
+
         return ['success' => true, 'filename' => $filename, 'url' => FORM_IMAGE_URL . $filename];
+    }
+
+    function compressFormImage(string $filepath, string $mimeType): void
+    {
+        if (!function_exists('imagecreatetruecolor') || !is_file($filepath)) {
+            return;
+        }
+
+        $maxEdge = 1600;
+        if ($mimeType === 'image/jpeg' || $mimeType === 'image/jpg') {
+            $source = @imagecreatefromjpeg($filepath);
+        } elseif ($mimeType === 'image/png') {
+            $source = @imagecreatefrompng($filepath);
+        } elseif ($mimeType === 'image/webp' && function_exists('imagecreatefromwebp')) {
+            $source = @imagecreatefromwebp($filepath);
+        } else {
+            return;
+        }
+
+        if (!$source) {
+            return;
+        }
+
+        if (($mimeType === 'image/jpeg' || $mimeType === 'image/jpg') && function_exists('exif_read_data')) {
+            $exif = @exif_read_data($filepath);
+            $orientation = (int)($exif['Orientation'] ?? 1);
+            $angle = $orientation === 3 ? 180 : ($orientation === 6 ? -90 : ($orientation === 8 ? 90 : 0));
+            if ($angle !== 0) {
+                $rotated = imagerotate($source, $angle, 0);
+                if ($rotated) {
+                    imagedestroy($source);
+                    $source = $rotated;
+                }
+            }
+        }
+
+        $width = imagesx($source);
+        $height = imagesy($source);
+        if ($width < 1 || $height < 1) {
+            imagedestroy($source);
+            return;
+        }
+
+        $scale = min(1, $maxEdge / max($width, $height));
+        $newWidth = max(1, (int)round($width * $scale));
+        $newHeight = max(1, (int)round($height * $scale));
+
+        $canvas = imagecreatetruecolor($newWidth, $newHeight);
+        if ($mimeType === 'image/png' || $mimeType === 'image/webp') {
+            imagealphablending($canvas, false);
+            imagesavealpha($canvas, true);
+            $transparent = imagecolorallocatealpha($canvas, 0, 0, 0, 127);
+            imagefilledrectangle($canvas, 0, 0, $newWidth, $newHeight, $transparent);
+        }
+        imagecopyresampled($canvas, $source, 0, 0, 0, 0, $newWidth, $newHeight, $width, $height);
+        imagedestroy($source);
+
+        $tempPath = $filepath . '.tmp';
+        if ($mimeType === 'image/png') {
+            $saved = imagepng($canvas, $tempPath, 6);
+        } elseif ($mimeType === 'image/webp' && function_exists('imagewebp')) {
+            $saved = imagewebp($canvas, $tempPath, 75);
+        } else {
+            $saved = imagejpeg($canvas, $tempPath, 75);
+        }
+        imagedestroy($canvas);
+
+        if (!$saved || !is_file($tempPath)) {
+            @unlink($tempPath);
+            return;
+        }
+
+        $originalSize = filesize($filepath);
+        $newSize = filesize($tempPath);
+        if ($newSize === false || ($originalSize !== false && $newSize >= $originalSize)) {
+            @unlink($tempPath);
+            return;
+        }
+
+        if (!@rename($tempPath, $filepath)) {
+            @unlink($tempPath);
+        }
     }
 
      function handleBase64Photo($base64String, $uploadDir)

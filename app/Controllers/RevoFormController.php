@@ -255,33 +255,31 @@ class RevoFormController extends Controller
 
        
 
-        $token = $this->getAuthToken();        
-        if($token!="undefined"){
+        $token = $this->getAuthToken();
+        $formModel = $this->model('RevoForm');
 
-            $user = $this->requireAuth();
-            if (!$user || !isset($user['role']) || (int)$user['role'] !== 4) {
+        // Logged-in members (role 4): scoped submission counts + breadcrumb strip.
+        // Anyone else (guest / other roles previewing a link): public form payload.
+        if ($token && $token !== 'undefined') {
+            $user = $this->verifyAuth();
+            if ($user && isset($user['role']) && (int)$user['role'] === 4) {
+                $form = $formModel->getByPromoteId((int)$id, (int)$user['sub']);
+                if (!$form) {
+                    $this->error('Form not found', 404);
+                    return;
+                }
+                $this->success($form, 'Form retrieved successfully');
                 return;
             }
-
-            $formModel = $this->model('RevoForm');
-            $form = $formModel->getByPromoteId((int)$id, (int)$user['sub']);
-            if (!$form) {
-                $this->error('Form not found', 404);
-                return;
-            }
-
-            $this->success($form, 'Form retrieved successfully');
-        }else{
-            $formModel = $this->model('RevoForm');
-            $form = $formModel->getByPromoteId((int)$id);
-            if (!$form) {
-                $this->error('Form not found', 404);
-                return;
-            }
-
-            $this->success($form, 'Form retrieved successfully');
-
         }
+
+        $form = $formModel->getByPromoteId((int)$id);
+        if (!$form) {
+            $this->error('Form not found', 404);
+            return;
+        }
+
+        $this->success($form, 'Form retrieved successfully');
     }
 
     // public function getRefundFormByPromoteId()

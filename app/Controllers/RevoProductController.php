@@ -163,6 +163,20 @@ class RevoProductController extends Controller
         $data['max_submission_by_one'] = ($data['is_multiple_submission_by_one']==1) ? (int)$data['max_submission_by_one'] : 1;
         $data['default_completed_order'] = (isset($data['default_completed_order'])) ? (int)$data['default_completed_order'] : 0;
         $data['googlesheet_url'] = isset($data['googlesheet_url']) ? trim((string)$data['googlesheet_url']) : '';
+        $data['product_link'] = isset($data['product_link']) ? trim((string)$data['product_link']) : '';
+        if ($data['product_link'] === '') {
+            $this->error('product_link is required', 400);
+            return;
+        }
+        if (!isset($data['less']) || $data['less'] === '' || !is_numeric($data['less'])) {
+            $this->error('Less amount is required', 400);
+            return;
+        }
+        $data['less'] = round((float)$data['less'], 2);
+        if ($data['less'] < 0) {
+            $this->error('Less amount cannot be negative.', 400);
+            return;
+        }
         $data['updated_by'] = (int)$user['sub'];
         $data['created_by'] = (int)$user['sub'];
         $data['updated_on'] = date('Y-m-d H:i:s');
@@ -176,8 +190,12 @@ class RevoProductController extends Controller
         $result = $productModel->create($data);
 
         if ($result['status'] && $result['error'] === 201) {
-
-
+            $this->model('RevoProductPromote')->saveSheetForCompany(
+                (int)$result['id'],
+                (int)$data['company_id'],
+                (string)($data['googlesheet_url'] ?? ''),
+                (int)$user['sub']
+            );
 
             $response = [
                 'id' => $result['id'],
@@ -189,6 +207,8 @@ class RevoProductController extends Controller
                 'is_multiple_submission_by_one' => (int)$data['is_multiple_submission_by_one'],
                 'max_submission_by_one' => (int)$data['max_submission_by_one'],
                 'default_completed_order' => (int)$data['default_completed_order'],
+                'product_link' => $data['product_link'],
+                'less' => $data['less'],
                 'created_by' => (int)$data['created_by'],
             ];
             $this->success($response, 'Product created successfully', 201);
@@ -213,6 +233,7 @@ class RevoProductController extends Controller
      * - is_multiple_submission_by_one
      * - max_submission_by_one
      * - default_completed_order
+     * - product_link (required)
      * - updated_by
      */
     public function update()
@@ -268,24 +289,15 @@ class RevoProductController extends Controller
                 $this->error($uploadResult['message'], $uploadResult['code'] ?? 400);
                 return;
             }
-        } else {
-            $photoFilename = $data['photo'];
-                        // Handle JSON request
-                       // $data = $this->getRequestBody();
-                        
-                        // If photo is sent as base64 in JSON
-            // if (!empty($data['photo']) && $data['photo']!='null' && is_string($data['photo'])) {
-            //     $uploadResult = handleBase64Photo($data['photo'], PRODUCT_UPLOAD_DIR);
-            //     if ($uploadResult['success']) {
-            //         $photoFilename = $uploadResult['filename'];
-            //     } else {
-            //         $this->error($uploadResult['message'], $uploadResult['code'] ?? 400);
-            //         return;
-            //     }
-            // }
+        } elseif (isset($data['photo']) && $data['photo'] !== '' && $data['photo'] !== 'null') {
+            $photoFilename = (string)$data['photo'];
         }
 
-        $data['photo'] = $photoFilename;
+        if ($photoFilename !== '') {
+            $data['photo'] = $photoFilename;
+        } else {
+            unset($data['photo']);
+        }
         $data['id'] = (int)$id;
         $data['company_id'] = (int)$data['company_id'];
         $data['brand_id'] = (int)$data['brand_id'];
@@ -294,6 +306,23 @@ class RevoProductController extends Controller
         $data['is_multiple_submission_by_one'] = (int)$data['is_multiple_submission_by_one'];
         $data['max_submission_by_one'] = (int)$data['max_submission_by_one'];
         $data['default_completed_order'] = (int)$data['default_completed_order'];
+        if (array_key_exists('googlesheet_url', $data)) {
+            $data['googlesheet_url'] = trim((string)$data['googlesheet_url']);
+        }
+        $data['product_link'] = isset($data['product_link']) ? trim((string)$data['product_link']) : '';
+        if ($data['product_link'] === '') {
+            $this->error('product_link is required', 400);
+            return;
+        }
+        if (!isset($data['less']) || $data['less'] === '' || !is_numeric($data['less'])) {
+            $this->error('Less amount is required', 400);
+            return;
+        }
+        $data['less'] = round((float)$data['less'], 2);
+        if ($data['less'] < 0) {
+            $this->error('Less amount cannot be negative.', 400);
+            return;
+        }
         $data['updated_by'] = (int)$user['sub'];
         $data['created_by'] = (int)$user['sub'];
         $data['updated_on'] = date('Y-m-d H:i:s');
@@ -304,6 +333,14 @@ class RevoProductController extends Controller
         $updated = $productModel->update((int)$id, $data);
 
         if ($updated) {
+            if (array_key_exists('googlesheet_url', $data)) {
+                $this->model('RevoProductPromote')->saveSheetForCompany(
+                    (int)$id,
+                    (int)$data['company_id'],
+                    (string)$data['googlesheet_url'],
+                    (int)$user['sub']
+                );
+            }
             $updatedProduct = $productModel->getById((int)$id);
             $this->success($updatedProduct, 'Product updated successfully');
         } else {
@@ -356,8 +393,8 @@ class RevoProductController extends Controller
             $this->error('Product ID is required', 400);
             return;
         }
-        $status = $data['status'];
-        if ($status===null) {
+        $status = $data['status'] ?? null;
+        if ($status === null || $status === '') {
             $this->error('Status is required', 400);
             return;
         }
@@ -374,13 +411,38 @@ class RevoProductController extends Controller
         if (!$companyId) {
             $this->error('Company ID is required', 400);
         }
-        
+
         $productModel = $this->model('RevoProduct');
-        $product = $productModel->promoteDemoteProduct((int)$id,(int)$companyId,(int)$status);
+        $existingProduct = $productModel->getById((int)$id);
+        if (!$existingProduct) {
+            $this->error('Product not found', 404);
+            return;
+        }
+
+        $less = null;
+        if ((int)$status === 1) {
+            if (isset($data['less']) && $data['less'] !== '' && is_numeric($data['less'])) {
+                $less = round((float)$data['less'], 2);
+            } elseif (isset($existingProduct['less']) && $existingProduct['less'] !== '' && is_numeric($existingProduct['less'])) {
+                $less = round((float)$existingProduct['less'], 2);
+            } else {
+                $this->error('Less amount is required when promoting a product.', 400);
+                return;
+            }
+            if ($less < 0) {
+                $this->error('Less amount cannot be negative.', 400);
+                return;
+            }
+        } elseif (isset($data['less']) && $data['less'] !== '' && is_numeric($data['less'])) {
+            $less = round((float)$data['less'], 2);
+        }
+
+        $product = $productModel->promoteDemoteProduct((int)$id, (int)$companyId, (int)$status, $less);
         if (!$product) {
             $this->error('Product not found', 404);
             return;
         }
+        $this->model('RevoNotification')->onCompanyPromotion((int)$companyId, (int)$id, (int)$status);
         $this->success($product, 'Product promoted successfully');
         
     }
@@ -399,6 +461,7 @@ class RevoProductController extends Controller
         $brand_id = isset($_GET['brand_id']) ? (int)$_GET['brand_id'] : null;
         $has_submission = isset($_GET['has_submission']) ? (int)$_GET['has_submission'] : null;
         $has_refund = isset($_GET['has_refund']) ? (int)$_GET['has_refund'] : null;
+        $companyId = isset($_GET['company_id']) ? (int)$_GET['company_id'] : 0;
         
         $page = max(1, $page);
         $perPage = max(1, $perPage);
@@ -423,7 +486,15 @@ class RevoProductController extends Controller
             return;
         }
         $productModel = $this->model('RevoProduct');
-        $result = $productModel->getMediatorProductsPaginated((int)$mediatorId, $page, $perPage, $brand_id, $has_submission, $has_refund);
+        $result = $productModel->getMediatorProductsPaginated(
+            (int)$mediatorId,
+            $page,
+            $perPage,
+            $brand_id,
+            $has_submission,
+            $has_refund,
+            $companyId
+        );
         $this->success($result, 'Products retrieved successfully');
     }
 
@@ -531,7 +602,9 @@ class RevoProductController extends Controller
         if (!$user) {
             return;
         }
-        if (!isset($user['role']) || (int)$user['role'] !== 4) {
+        $role = isset($user['role']) ? (int)$user['role'] : 0;
+        // Company, mediator, and user can open a specific promote (promote ids differ).
+        if ($role !== 2 && $role !== 3 && $role !== 4) {
             $this->error('You are not authorized to get a product.', 401);
             return;
         }
@@ -553,34 +626,132 @@ class RevoProductController extends Controller
             return;
         }
 
-        $userId = $user['sub'];
-        $userRole = $user['role'];
-        // if ($userRole = 1) {
-        //     $this->error('You are not authorized to get a dashboard.', 401);
-        //     return;
-        // }
+        $userId = (int)$user['sub'];
+        $userRole = (int)$user['role'];
 
-        $userRoleModel = $this->model('RevoUserRole');
-        $userRoleArr = $userRoleModel->getRoles((int)$userId);
-        if (!$userRoleArr) {
-            $this->error('User role not found', 404);
-            return;
-        }
+        // Super admin (role 1) is allowed from JWT even when revo_user_roles has no row yet.
+        if ($userRole !== 1) {
+            $userRoleModel = $this->model('RevoUserRole');
+            $userRoleArr = $userRoleModel->getRoles($userId);
+            if (!$userRoleArr) {
+                $this->error('User role not found', 404);
+                return;
+            }
 
-        if (!in_array($userRole, $userRoleArr)) {
-            $this->error('You are not authorized to get a dashboard.', 401);
-            return;
+            if (!in_array($userRole, $userRoleArr, false)) {
+                $this->error('You are not authorized to get a dashboard.', 401);
+                return;
+            }
         }
 
         $productModel = $this->model('RevoProduct');
-        $products = $productModel->getDashboard((int)$userId,$userRole);
+        $products = $productModel->getDashboard($userId, $userRole);
         if (!$products) {
             $this->error('Products not found', 404);
             return;
         }
         $this->success($products, 'Products retrieved successfully');
-        
-        
+    }
+
+    /**
+     * GET /admin/analytics?period=30|90|365|all
+     * Super-admin platform reports.
+     */
+    public function adminAnalytics()
+    {
+        if ($this->getMethod() !== 'GET') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+        if ((int)($user['role'] ?? 0) !== 1) {
+            $this->error('You are not authorized to view platform analytics.', 403);
+            return;
+        }
+
+        $period = isset($_GET['period']) ? (string)$_GET['period'] : '90';
+        $report = $this->model('RevoProduct')->getAdminAnalytics($period);
+        $this->success($report, 'Admin analytics retrieved successfully');
+    }
+
+    /**
+     * POST /products/promote/sheet
+     * Saves the Google Sheet on the caller's own promoted product.
+     */
+    public function savePromoteSheet()
+    {
+        if ($this->getMethod() !== 'POST') {
+            $this->error('Method not allowed', 405);
+            return;
+        }
+
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
+        }
+
+        $role = (int)($user['role'] ?? 0);
+        if ($role !== 2 && $role !== 3) {
+            $this->error('You are not authorized to update this Google Sheet.', 403);
+            return;
+        }
+
+        $data = $this->getRequestBody();
+        $productId = (int)($data['product_id'] ?? 0);
+        $url = trim((string)($data['googlesheet_url'] ?? ''));
+        if ($productId <= 0) {
+            $this->error('Product ID is required', 400);
+            return;
+        }
+
+        $productModel = $this->model('RevoProduct');
+        $product = $role === 2
+            ? $productModel->getById($productId)
+            : $productModel->getMediatorByPromoteId($productId, $this->mediatorIdForUser((int)$user['sub']));
+        if (!$product) {
+            $this->error('Product not found', 404);
+            return;
+        }
+
+        $promoteModel = $this->model('RevoProductPromote');
+        if ($role === 2) {
+            $company = $this->model('RevoCompany')->getByUserId((int)$user['sub']);
+            $companyId = (int)($company['company'] ?? 0);
+            if ($companyId <= 0 || $companyId !== (int)($product['company_id'] ?? 0)) {
+                $this->error('You are not authorized to update this Google Sheet.', 403);
+                return;
+            }
+            $saved = $promoteModel->saveSheetForCompany($productId, $companyId, $url, (int)$user['sub']);
+        } else {
+            $mediator = $this->model('RevoMediator')->getByUserId((int)$user['sub']);
+            $mediatorId = (int)($mediator['id'] ?? 0);
+            if ($mediatorId <= 0) {
+                $this->error('Mediator not found', 404);
+                return;
+            }
+            $saved = $promoteModel->saveSheetForMediator($productId, $mediatorId, $url, (int)$user['sub']);
+        }
+
+        if (empty($saved['status'])) {
+            $code = (int)($saved['error'] ?? 500);
+            $this->error($saved['message'] ?? 'Failed to save Google Sheet', $code >= 400 ? $code : 500);
+            return;
+        }
+
+        $this->success([
+            'product_id' => $productId,
+            'googlesheet_url' => (string)($saved['googlesheet_url'] ?? $url),
+        ], 'Google Sheet saved');
+    }
+
+    private function mediatorIdForUser(int $userId): int
+    {
+        $mediator = $this->model('RevoMediator')->getByUserId($userId);
+        return (int)($mediator['id'] ?? 0);
     }
 
 }

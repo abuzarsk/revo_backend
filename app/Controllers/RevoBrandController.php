@@ -125,7 +125,7 @@ class RevoBrandController extends Controller
         } elseif ($result['error'] === 400) {
             $this->error($result['message'] ?? 'Invalid data for brand', 400);
         } elseif ($result['error'] === 409) {
-            $this->error('Brand already exists', 409);
+            $this->error($result['message'] ?? 'A brand with this name already exists', 409);
         } else {
             $this->error($result['message'] ?? 'Failed to create brand', 500);
         }
@@ -171,8 +171,20 @@ class RevoBrandController extends Controller
         $data = $this->getRequestBody();
         $data['company_id'] = (int)$company['company'];
         $data['updated_by'] = (int)$user['sub'];
+        if (isset($data['brand_name'])) {
+            $data['brand_name'] = trim((string)$data['brand_name']);
+        }
 
         $brandModel = $this->model('RevoBrand');
+        if (
+            isset($data['brand_name'])
+            && $data['brand_name'] !== ''
+            && $brandModel->findByNameForCompany((int)$company['company'], $data['brand_name'], (int)$id)
+        ) {
+            $this->error('A brand with this name already exists', 409);
+            return;
+        }
+
         $updated = $brandModel->update((int)$id, $data);
 
         if ($updated) {
@@ -199,14 +211,39 @@ class RevoBrandController extends Controller
             return;
         }
 
-        $brandModel = $this->model('RevoBrand');
-        $deleted = $brandModel->delete((int)$id);
-
-        if ($deleted) {
-            $this->success(null, 'Brand deleted successfully');
-        } else {
-            $this->error('Failed to delete brand', 500);
+        $user = $this->requireAuth();
+        if (!$user) {
+            return;
         }
+        if ((int)($user['role'] ?? 0) !== 2) {
+            $this->error('You are not authorized to delete a brand.', 403);
+            return;
+        }
+
+        $company = $this->model('RevoCompany')->getByUserId((int)$user['sub']);
+        if (!$company) {
+            $this->error('Company not found', 404);
+            return;
+        }
+
+        $brandModel = $this->model('RevoBrand');
+        $brand = $brandModel->getById((int)$id);
+        if (!$brand || (int)$brand['company_id'] !== (int)$company['company']) {
+            $this->error('Brand not found', 404);
+            return;
+        }
+
+        if ($brandModel->productCount((int)$id) > 0) {
+            $this->error('This brand is used by products, so it cannot be deleted.', 409);
+            return;
+        }
+
+        if (!$brandModel->deleteForCompany((int)$id, (int)$company['company'])) {
+            $this->error('Failed to delete brand', 500);
+            return;
+        }
+
+        $this->success(null, 'Brand deleted successfully');
     }
 
     public function getbrandslist()

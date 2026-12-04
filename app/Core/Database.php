@@ -27,6 +27,7 @@ class Database
             ];
 
             $this->pdo = new PDO($dsn, DB_USER, DB_PASS, $options);
+            $this->pdo->exec("SET time_zone = '+05:30'");
         } catch (PDOException $e) {
             throw new \Exception('Database connection failed: ' . $e->getMessage());
         }

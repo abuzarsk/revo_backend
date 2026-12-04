@@ -82,6 +82,29 @@ class RevoBrand extends Model
         return $row !== false ? $row : null;
     }
 
+    public function findByNameForCompany(int $companyId, string $name, int $exceptId = 0): ?array
+    {
+        $name = trim($name);
+        if ($companyId <= 0 || $name === '') {
+            return null;
+        }
+
+        $sql = "SELECT id, brand_name
+                FROM {$this->table}
+                WHERE company_id = :company_id
+                  AND LOWER(TRIM(brand_name)) = LOWER(TRIM(:brand_name))
+                  AND id <> :except_id
+                LIMIT 1";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        $stmt->bindValue(':brand_name', $name, PDO::PARAM_STR);
+        $stmt->bindValue(':except_id', $exceptId, PDO::PARAM_INT);
+        $stmt->execute();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row !== false ? $row : null;
+    }
+
     public function create(array $data): array
     {
         $required = [
@@ -98,6 +121,15 @@ class RevoBrand extends Model
                     'message' => "Field {$field} is required",
                 ];
             }
+        }
+
+        $data['brand_name'] = trim((string)$data['brand_name']);
+        if ($this->findByNameForCompany((int)$data['company_id'], $data['brand_name'])) {
+            return [
+                'status' => false,
+                'error' => 409,
+                'message' => 'A brand with this name already exists',
+            ];
         }
 
         $now = date('Y-m-d H:i:s');
@@ -180,13 +212,25 @@ class RevoBrand extends Model
         return $stmt->execute($params);
     }
 
-    public function delete(int $id): bool
+    public function productCount(int $brandId): int
     {
-        $sql = "DELETE FROM {$this->table} WHERE id = :id";
+        $sql = "SELECT COUNT(*) FROM revo_products WHERE brand_id = :id";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':id', $brandId, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return (int)$stmt->fetchColumn();
+    }
+
+    public function deleteForCompany(int $id, int $companyId): bool
+    {
+        $sql = "DELETE FROM {$this->table} WHERE id = :id AND company_id = :company_id";
         $stmt = $this->getDb()->prepare($sql);
         $stmt->bindValue(':id', $id, PDO::PARAM_INT);
+        $stmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        $stmt->execute();
 
-        return $stmt->execute();
+        return $stmt->rowCount() > 0;
     }
 
     public function getBrandsList(int $role, int $userId): array

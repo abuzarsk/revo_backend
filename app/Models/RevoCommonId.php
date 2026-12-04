@@ -76,16 +76,43 @@ class RevoCommonId extends Model
 
     public function getByCompanyId(int $companyId): ?array
     {
-        $sql = "SELECT * FROM {$this->table} WHERE company_id = :company_id LIMIT 1";
+        $sql = "SELECT * FROM {$this->table}
+                WHERE company_id = :company_id AND mediator_id = -1
+                LIMIT 1";
         $stmt = $this->getDb()->prepare($sql);
         $stmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
         $stmt->execute();
         return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
     }
 
+    /**
+     * Ensure a company common_id exists (mediator_id = -1).
+     */
+    public function ensureForCompany(int $companyId, int $userId = 0): ?array
+    {
+        $existing = $this->getByCompanyId($companyId);
+        if ($existing && (int)($existing['unique_id'] ?? 0) > 0) {
+            return $existing;
+        }
+
+        $created = $this->create([
+            'company_id' => $companyId,
+            'mediator_id' => -1,
+            'created_by' => $userId > 0 ? $userId : $companyId,
+            'updated_by' => $userId > 0 ? $userId : $companyId,
+        ]);
+        if (empty($created['status'])) {
+            return null;
+        }
+
+        return $this->getByCompanyId($companyId);
+    }
+
     public function getByMediatorId(int $mediatorId): ?array
     {
-        $sql = "SELECT * FROM {$this->table} WHERE mediator_id = :mediator_id LIMIT 1";
+        $sql = "SELECT * FROM {$this->table}
+                WHERE mediator_id = :mediator_id AND company_id = -1
+                LIMIT 1";
         $stmt = $this->getDb()->prepare($sql);
         $stmt->bindValue(':mediator_id', $mediatorId, PDO::PARAM_INT);
         $stmt->execute();

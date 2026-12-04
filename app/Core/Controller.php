@@ -149,7 +149,35 @@ class Controller
             return null;
         }
 
+        if ($this->pendingCompanyIsBlocked($user)) {
+            $this->error('Your company is waiting for super admin approval.', 403);
+            return null;
+        }
+
         return $user;
+    }
+
+    /**
+     * A company can sign in before approval, but company actions stay closed
+     * until status is verified. Profile and role switching stay available.
+     */
+    private function pendingCompanyIsBlocked(array $user): bool
+    {
+        if ((int)($user['role'] ?? 0) !== 2) {
+            return false;
+        }
+
+        $path = parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH) ?? '';
+        $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+        if ($method === 'GET' && preg_match('#/company/profile$#', $path)) {
+            return false;
+        }
+        if (preg_match('#/auth/change-role$#', $path)) {
+            return false;
+        }
+
+        $company = $this->model('RevoCompany')->getByUserId((int)($user['sub'] ?? 0));
+        return (int)($company['status'] ?? 0) !== 1;
     }
 }
 

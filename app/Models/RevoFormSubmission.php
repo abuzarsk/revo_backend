@@ -40,42 +40,114 @@ class RevoFormSubmission extends Model
         return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
     
-    public function getAllByFormSubmissions(int $userId, int $promote_id): array
-    {
-        return $this->getAllByFormSubmissionsPaginated($userId, $promote_id, 1, 9999)['data'];
+    public function getAllByFormSubmissions(
+        int $userId,
+        int $company_id,
+        int $mediator_id,
+        int $promote_id
+    ): array {
+        return $this->getAllByFormSubmissionsPaginated(
+            $userId,
+            $company_id,
+            $mediator_id,
+            $promote_id,
+            1,
+            9999
+        )['data'];
     }
 
     public function getAllByFormSubmissionsPaginated(
         int $userId,
         int $company_id,
         int $mediator_id,
-        int $product_id,
+        int $promote_id,
         int $page = 1,
-        int $perPage = Pagination_Default_Subsmission_Per_Page
+        int $perPage = Pagination_Default_Subsmission_Per_Page,
+        string $orderId = '',
+        string $promotedBy = ''
     ): array {
         $page = max(1, $page);
         $perPage = max($this->paginationPerPage, $perPage);
         $offset = ($page - 1) * $perPage;
-
-        $mediator_join = "LEFT JOIN revo_refund_submission AS rs ON s.id = rs.submission_id";
-
-        if($mediator_id != -1){
-            $mediator_join = "INNER JOIN revo_common_ids AS ci ON ci.company_id=$company_id AND ci.mediator_id=$mediator_id
-                INNER JOIN revo_products_promote AS pp ON pp.product_id = pp.product_id  AND s.promote_id=pp.id AND pp.common_id= ci.unique_id
-                LEFT JOIN revo_refund_submission AS rs ON s.id = rs.submission_id AND s.promote_id = pp.id 
-                ";
+        $orderId = trim($orderId);
+        if (strlen($orderId) > 80) {
+            $orderId = substr($orderId, 0, 80);
         }
+        $promotedBy = trim($promotedBy);
+        if (strlen($promotedBy) > 80) {
+            $promotedBy = substr($promotedBy, 0, 80);
+        }
+
+        // Access is enforced via product ownership (company) or connection (mediator).
+        // Always join the latest refund row so accept/reject targets the active request.
+        $refundJoin = "LEFT JOIN revo_refund_submission AS rs
+                ON rs.submission_id = s.id
+                AND rs.id = (
+                    SELECT MAX(r2.id)
+                    FROM revo_refund_submission AS r2
+                    WHERE r2.submission_id = s.id
+                )";
+
+        if ($company_id != -1) {
+            $access_join = "INNER JOIN revo_products_promote AS access_pp ON access_pp.id = s.promote_id
+                INNER JOIN revo_products AS access_p ON access_p.id = access_pp.product_id AND access_p.company_id = {$company_id}
+                {$refundJoin}";
+        } elseif ($mediator_id != -1) {
+            $access_join = "INNER JOIN revo_products_promote AS access_pp ON access_pp.id = s.promote_id
+                INNER JOIN revo_products AS access_p ON access_p.id = access_pp.product_id
+                INNER JOIN revo_connects AS access_c
+                    ON access_c.company_id = access_p.company_id
+                    AND access_c.mediator_id = {$mediator_id}
+                    AND access_c.user_id = -1
+                    AND access_c.status = 1
+                {$refundJoin}";
+        } else {
+            $access_join = "INNER JOIN revo_products_promote AS access_pp ON access_pp.id = s.promote_id
+                INNER JOIN revo_products AS access_p ON access_p.id = access_pp.product_id
+                {$refundJoin}";
+        }
+
+        // Company: all promotes for this product (company + mediator).
+        // Mediator/user: only the requested promote_id.
+        $promoteScope = $company_id != -1
+            ? "access_pp.product_id = (
+                    SELECT seed_pp.product_id
+                    FROM revo_products_promote AS seed_pp
+                    WHERE seed_pp.id = :promote_id
+                    LIMIT 1
+               )"
+            : "s.promote_id = :promote_id";
 
         $fromWhere = "FROM revo_form_submission AS s
                 INNER JOIN revo_users AS u ON s.user_id = u.revo_user_id
                 INNER JOIN revo_forms AS f ON f.id = s.form_id
+                {$access_join}
+                LEFT JOIN revo_products_promote AS promoter_pp ON promoter_pp.id = s.promote_id
+                LEFT JOIN revo_common_ids AS promoter_ci ON promoter_ci.unique_id = promoter_pp.common_id
+                LEFT JOIN revo_company AS promoter_company
+                    ON promoter_company.id = promoter_ci.company_id AND promoter_ci.company_id > 0
+                LEFT JOIN revo_mediator AS promoter_mediator
+                    ON promoter_mediator.id = promoter_ci.mediator_id AND promoter_ci.mediator_id > 0
+                WHERE {$promoteScope}";
 
-                {$mediator_join}
-                WHERE f.product_id = $product_id";
+        if ($orderId !== '') {
+            $fromWhere .= " AND LOWER(TRIM(COALESCE(s.order_id, ''))) LIKE :order_id";
+        }
+        if ($promotedBy !== '') {
+            $fromWhere .= " AND LOWER(TRIM(
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN COALESCE(NULLIF(promoter_company.company_name, ''), promoter_company.alias, '')
+                    WHEN promoter_ci.mediator_id > 0 THEN COALESCE(NULLIF(promoter_mediator.mediator_name, ''), promoter_mediator.alias, '')
+                    ELSE ''
+                END
+            )) LIKE :promoted_by";
+        }
 
         $countSql = "SELECT COUNT(*) AS total {$fromWhere}"; 
         $countStmt = $this->getDb()->prepare($countSql);
-        // $countStmt->bindValue(':promote_id', $promote_id, PDO::PARAM_INT);
+        $countStmt->bindValue(':promote_id', $promote_id, PDO::PARAM_INT);
+        $this->bindOrderIdFilter($countStmt, $orderId);
+        $this->bindPromotedByFilter($countStmt, $promotedBy);
         $countStmt->execute();
         $total = (int)($countStmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
 
@@ -87,6 +159,7 @@ class RevoFormSubmission extends Model
                     s.submission,
                     (SELECT product_id FROM revo_forms WHERE id = s.form_id LIMIT 1) as product_id,
                     (SELECT COUNT(*) FROM revo_refund_submission WHERE submission_id = s.id) as refund_submission_count,
+                    rs.id AS refund_submission_id,
                     rs.submission_text as refund_submission_text,
                     COALESCE(rs.accept_status, 0) as refund_accept_status,
                     COALESCE(rs.accept_reject_remark, '') as refund_accept_reject_remark,
@@ -99,14 +172,31 @@ class RevoFormSubmission extends Model
                     s.created_by,
                     u.revo_user_name,
                     u.revo_user_email,
-                    u.revo_user_phone
+                    u.revo_user_phone,
+                    CASE
+                        WHEN promoter_ci.company_id > 0 THEN COALESCE(NULLIF(promoter_company.company_name, ''), promoter_company.alias, '')
+                        WHEN promoter_ci.mediator_id > 0 THEN COALESCE(NULLIF(promoter_mediator.mediator_name, ''), promoter_mediator.alias, '')
+                        ELSE ''
+                    END AS promoted_by,
+                    CASE
+                        WHEN promoter_ci.company_id > 0 THEN 'Company'
+                        WHEN promoter_ci.mediator_id > 0 THEN 'Mediator'
+                        ELSE ''
+                    END AS promoter_type,
+                    CASE
+                        WHEN promoter_ci.mediator_id > 0 THEN 'Via Mediator'
+                        WHEN promoter_ci.company_id > 0 THEN 'Direct'
+                        ELSE ''
+                    END AS submission_channel
                 {$fromWhere}
 
-                ORDER BY s.id ASC
+                ORDER BY s.id DESC
                 LIMIT :limit OFFSET :offset";
 
         $stmt = $this->getDb()->prepare($sql);
-        //$stmt->bindValue(':promote_id', $promote_id, PDO::PARAM_INT);
+        $stmt->bindValue(':promote_id', $promote_id, PDO::PARAM_INT);
+        $this->bindOrderIdFilter($stmt, $orderId);
+        $this->bindPromotedByFilter($stmt, $promotedBy);
         $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
         $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
         $stmt->execute();
@@ -125,13 +215,15 @@ class RevoFormSubmission extends Model
     }
 
     /**
-     * All product-form submissions for one company, with refund status.
+     * Super-admin submissions for one company product (includes rows without promote join).
+     *
+     * @return array{data:list<array>,counts:array,pagination:array}
      */
-    public function getCompanySubmissionsPaginated(
+    public function getAdminProductSubmissionsPaginated(
         int $companyId,
+        int $productId,
         int $page = 1,
-        int $perPage = 10,
-        int $productId = 0,
+        int $perPage = 20,
         string $status = 'all',
         string $search = ''
     ): array {
@@ -148,12 +240,17 @@ class RevoFormSubmission extends Model
             $status = 'all';
         }
 
-        $productClause = $productId > 0 ? ' AND p.id = :product_id' : '';
         $fromWhere = "FROM revo_form_submission AS s
             INNER JOIN revo_forms AS f ON f.id = s.form_id AND f.form_type = 1
             INNER JOIN revo_products AS p ON p.id = f.product_id
             INNER JOIN revo_company AS c ON c.id = p.company_id
             INNER JOIN revo_users AS u ON u.revo_user_id = s.user_id
+            LEFT JOIN revo_products_promote AS pp ON pp.id = s.promote_id
+            LEFT JOIN revo_common_ids AS promoter_ci ON promoter_ci.unique_id = pp.common_id
+            LEFT JOIN revo_company AS promoter_company
+                ON promoter_company.id = promoter_ci.company_id AND promoter_ci.company_id > 0
+            LEFT JOIN revo_mediator AS promoter_mediator
+                ON promoter_mediator.id = promoter_ci.mediator_id AND promoter_ci.mediator_id > 0
             LEFT JOIN revo_refund_submission AS rs
                 ON rs.submission_id = s.id
                 AND rs.id = (
@@ -161,7 +258,8 @@ class RevoFormSubmission extends Model
                     FROM revo_refund_submission AS r2
                     WHERE r2.submission_id = s.id
                 )
-            WHERE p.company_id = :company_id{$productClause}";
+            WHERE p.company_id = :company_id
+              AND p.id = :product_id";
 
         $summarySql = "SELECT
                 COUNT(*) AS total,
@@ -171,7 +269,8 @@ class RevoFormSubmission extends Model
                 SUM(CASE WHEN COALESCE(rs.accept_status, 0) = 1 THEN 1 ELSE 0 END) AS paid
             {$fromWhere}";
         $summaryStmt = $this->getDb()->prepare($summarySql);
-        $this->bindCompanySubmissionFilters($summaryStmt, $companyId, $productId);
+        $summaryStmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        $summaryStmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
         $summaryStmt->execute();
         $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
@@ -184,12 +283,20 @@ class RevoFormSubmission extends Model
             default => '',
         };
         $searchClause = $search !== ''
-            ? ' AND (CAST(s.id AS CHAR) LIKE :q_id OR u.revo_user_name LIKE :q_member OR p.name LIKE :q_product OR c.company_name LIKE :q_company)'
+            ? ' AND (CAST(s.id AS CHAR) LIKE :q_id OR u.revo_user_name LIKE :q_member OR s.order_id LIKE :q_order OR u.revo_user_email LIKE :q_email)'
             : '';
 
         $filteredWhere = $fromWhere . $statusClause . $searchClause;
         $countStmt = $this->getDb()->prepare("SELECT COUNT(*) AS total {$filteredWhere}");
-        $this->bindCompanySubmissionFilters($countStmt, $companyId, $productId, $search);
+        $countStmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        $countStmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        if ($search !== '') {
+            $like = '%' . $search . '%';
+            $countStmt->bindValue(':q_id', $like, PDO::PARAM_STR);
+            $countStmt->bindValue(':q_member', $like, PDO::PARAM_STR);
+            $countStmt->bindValue(':q_order', $like, PDO::PARAM_STR);
+            $countStmt->bindValue(':q_email', $like, PDO::PARAM_STR);
+        }
         $countStmt->execute();
         $total = (int)($countStmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
 
@@ -199,6 +306,163 @@ class RevoFormSubmission extends Model
                 s.promote_id,
                 s.user_id,
                 s.submission,
+                s.order_id,
+                s.order_amount AS product_price,
+                s.`less` AS less,
+                f.form_json,
+                s.created_on,
+                s.updated_on,
+                p.id AS product_id,
+                p.name AS product_name,
+                c.company_name,
+                u.revo_user_name,
+                u.revo_user_email,
+                (SELECT COUNT(*) FROM revo_refund_submission WHERE submission_id = s.id) AS refund_submission_count,
+                rs.id AS refund_submission_id,
+                rs.submission_text AS refund_submission,
+                COALESCE(rs.accept_status, 0) AS refund_accept_status,
+                COALESCE(rs.accept_reject_remark, '') AS refund_accept_reject_remark,
+                COALESCE(rs.accept_reject_screenshot, '') AS refund_screenshot,
+                CASE
+                    WHEN rs.id IS NULL THEN 'submitted'
+                    WHEN COALESCE(rs.accept_status, 0) = 1 THEN 'paid'
+                    WHEN COALESCE(rs.accept_status, 0) = 2 THEN 'rejected'
+                    ELSE 'under_review'
+                END AS status,
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN COALESCE(NULLIF(promoter_company.company_name, ''), promoter_company.alias, '')
+                    WHEN promoter_ci.mediator_id > 0 THEN COALESCE(NULLIF(promoter_mediator.mediator_name, ''), promoter_mediator.alias, '')
+                    ELSE ''
+                END AS promoted_by,
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN 'Company'
+                    WHEN promoter_ci.mediator_id > 0 THEN 'Mediator'
+                    ELSE ''
+                END AS promoter_type
+            {$filteredWhere}
+            ORDER BY COALESCE(s.updated_on, s.created_on) DESC, s.id DESC
+            LIMIT :limit OFFSET :offset";
+
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        $stmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        if ($search !== '') {
+            $like = '%' . $search . '%';
+            $stmt->bindValue(':q_id', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_member', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_order', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_email', $like, PDO::PARAM_STR);
+        }
+        $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        $data = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        return [
+            'data' => $data,
+            'counts' => [
+                'submitted' => (int)($summary['submitted'] ?? 0),
+                'under_review' => (int)($summary['under_review'] ?? 0),
+                'approved' => 0,
+                'rejected' => (int)($summary['rejected'] ?? 0),
+                'paid' => (int)($summary['paid'] ?? 0),
+            ],
+            'pagination' => [
+                'page' => $page,
+                'per_page' => $perPage,
+                'total' => $total,
+                'total_pages' => $perPage > 0 ? (int)ceil($total / $perPage) : 0,
+            ],
+        ];
+    }
+
+    /**
+     * All product-form submissions for one company, with refund status.
+     */
+    public function getCompanySubmissionsPaginated(
+        int $companyId,
+        int $page = 1,
+        int $perPage = 10,
+        int $productId = 0,
+        string $status = 'all',
+        string $search = '',
+        int $userId = 0,
+        int $submissionId = 0
+    ): array {
+        $page = max(1, $page);
+        $perPage = max(1, min(100, $perPage));
+        $offset = ($page - 1) * $perPage;
+        $search = trim($search);
+        if (strlen($search) > 80) {
+            $search = substr($search, 0, 80);
+        }
+        $submissionId = max(0, $submissionId);
+
+        $allowedStatus = ['all', 'action', 'submitted', 'under_review', 'approved', 'rejected', 'paid'];
+        if (!in_array($status, $allowedStatus, true)) {
+            $status = 'all';
+        }
+
+        $productClause = $productId > 0 ? ' AND p.id = :product_id' : '';
+        $userClause = $userId > 0 ? ' AND s.user_id = :user_id' : '';
+        $fromWhere = "FROM revo_form_submission AS s
+            INNER JOIN revo_forms AS f ON f.id = s.form_id AND f.form_type = 1
+            INNER JOIN revo_products AS p ON p.id = f.product_id
+            INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status IN (0, 1, 2)
+            INNER JOIN revo_company AS c ON c.id = p.company_id
+            INNER JOIN revo_users AS u ON u.revo_user_id = s.user_id
+            LEFT JOIN revo_common_ids AS promoter_ci ON promoter_ci.unique_id = pp.common_id
+            LEFT JOIN revo_company AS promoter_company
+                ON promoter_company.id = promoter_ci.company_id AND promoter_ci.company_id > 0
+            LEFT JOIN revo_mediator AS promoter_mediator
+                ON promoter_mediator.id = promoter_ci.mediator_id AND promoter_ci.mediator_id > 0
+            LEFT JOIN revo_refund_submission AS rs
+                ON rs.submission_id = s.id
+                AND rs.id = (
+                    SELECT MAX(r2.id)
+                    FROM revo_refund_submission AS r2
+                    WHERE r2.submission_id = s.id
+                )
+            WHERE p.company_id = :company_id{$productClause}{$userClause}";
+
+        $summarySql = "SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN rs.id IS NULL THEN 1 ELSE 0 END) AS submitted,
+                SUM(CASE WHEN rs.id IS NOT NULL AND COALESCE(rs.accept_status, 0) = 0 THEN 1 ELSE 0 END) AS under_review,
+                SUM(CASE WHEN COALESCE(rs.accept_status, 0) = 2 THEN 1 ELSE 0 END) AS rejected,
+                SUM(CASE WHEN COALESCE(rs.accept_status, 0) = 1 THEN 1 ELSE 0 END) AS paid
+            {$fromWhere}";
+        $summaryStmt = $this->getDb()->prepare($summarySql);
+        $this->bindCompanySubmissionFilters($summaryStmt, $companyId, $productId, '', $userId, 0);
+        $summaryStmt->execute();
+        $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        $statusClause = match ($status) {
+            'submitted' => ' AND rs.id IS NULL',
+            'under_review', 'action' => ' AND rs.id IS NOT NULL AND COALESCE(rs.accept_status, 0) = 0',
+            'rejected' => ' AND COALESCE(rs.accept_status, 0) = 2',
+            'paid' => ' AND COALESCE(rs.accept_status, 0) = 1',
+            'approved' => ' AND 1 = 0',
+            default => '',
+        };
+        $searchClause = $search !== ''
+            ? ' AND (CAST(s.id AS CHAR) LIKE :q_id OR u.revo_user_name LIKE :q_member OR p.name LIKE :q_product OR c.company_name LIKE :q_company OR s.order_id LIKE :q_order)'
+            : '';
+        $idClause = $submissionId > 0 ? ' AND s.id = :submission_id' : '';
+
+        $filteredWhere = $fromWhere . $statusClause . $searchClause . $idClause;
+        $countStmt = $this->getDb()->prepare("SELECT COUNT(*) AS total {$filteredWhere}");
+        $this->bindCompanySubmissionFilters($countStmt, $companyId, $productId, $search, $userId, $submissionId);
+        $countStmt->execute();
+        $total = (int)($countStmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
+
+        $sql = "SELECT
+                s.id,
+                s.form_id,
+                s.promote_id,
+                s.user_id,
+                s.submission,
+                s.order_id,
                 s.order_amount AS product_price,
                 s.`less` AS less,
                 f.form_json,
@@ -227,13 +491,28 @@ class RevoFormSubmission extends Model
                     WHEN COALESCE(rs.accept_status, 0) = 1 THEN 'paid'
                     WHEN COALESCE(rs.accept_status, 0) = 2 THEN 'rejected'
                     ELSE 'under_review'
-                END AS status
+                END AS status,
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN COALESCE(NULLIF(promoter_company.company_name, ''), promoter_company.alias, '')
+                    WHEN promoter_ci.mediator_id > 0 THEN COALESCE(NULLIF(promoter_mediator.mediator_name, ''), promoter_mediator.alias, '')
+                    ELSE ''
+                END AS promoted_by,
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN 'Company'
+                    WHEN promoter_ci.mediator_id > 0 THEN 'Mediator'
+                    ELSE ''
+                END AS promoter_type,
+                CASE
+                    WHEN promoter_ci.mediator_id > 0 THEN 'Via Mediator'
+                    WHEN promoter_ci.company_id > 0 THEN 'Direct'
+                    ELSE ''
+                END AS submission_channel
             {$filteredWhere}
             ORDER BY COALESCE(s.updated_on, s.created_on) DESC, s.id DESC
             LIMIT :limit OFFSET :offset";
 
         $stmt = $this->getDb()->prepare($sql);
-        $this->bindCompanySubmissionFilters($stmt, $companyId, $productId, $search);
+        $this->bindCompanySubmissionFilters($stmt, $companyId, $productId, $search, $userId, $submissionId);
         $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
         $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
         $stmt->execute();
@@ -243,21 +522,28 @@ class RevoFormSubmission extends Model
             $less = $this->numericAmount($submissionRow['less'] ?? null);
             $submissionRow['product_price'] = $price;
             $submissionRow['less'] = $less;
-            $submissionRow['expected_price'] = ($price !== null && $less !== null)
-                ? round($price - $less, 2)
+            // Refund amount = product amount − less (missing less treated as 0).
+            $submissionRow['expected_price'] = $price !== null
+                ? round($price - ($less ?? 0), 2)
                 : null;
         }
         unset($submissionRow);
 
-        $productsStmt = $this->getDb()->prepare(
-            "SELECT DISTINCT p.id, p.name
+        $productsSql = "SELECT DISTINCT p.id, p.name
             FROM revo_products AS p
             INNER JOIN revo_forms AS f ON f.product_id = p.id AND f.form_type = 1
             INNER JOIN revo_form_submission AS s ON s.form_id = f.id
-            WHERE p.company_id = :company_id
-            ORDER BY p.name ASC"
-        );
+            INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status IN (0, 1, 2)
+            WHERE p.company_id = :company_id";
+        if ($userId > 0) {
+            $productsSql .= ' AND s.user_id = :user_id';
+        }
+        $productsSql .= ' ORDER BY p.name ASC';
+        $productsStmt = $this->getDb()->prepare($productsSql);
         $productsStmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
+        if ($userId > 0) {
+            $productsStmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        }
         $productsStmt->execute();
 
         return [
@@ -283,11 +569,363 @@ class RevoFormSubmission extends Model
         \PDOStatement $stmt,
         int $companyId,
         int $productId,
-        string $search = ''
+        string $search = '',
+        int $userId = 0,
+        int $submissionId = 0
     ): void {
         $stmt->bindValue(':company_id', $companyId, PDO::PARAM_INT);
         if ($productId > 0) {
             $stmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        }
+        if ($userId > 0) {
+            $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        }
+        if ($submissionId > 0) {
+            $stmt->bindValue(':submission_id', $submissionId, PDO::PARAM_INT);
+        }
+        if ($search !== '') {
+            $like = '%' . $search . '%';
+            $stmt->bindValue(':q_id', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_member', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_product', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_company', $like, PDO::PARAM_STR);
+            $stmt->bindValue(':q_order', $like, PDO::PARAM_STR);
+        }
+    }
+
+    /**
+     * Submissions for one end-user under a company or mediator owner.
+     *
+     * @return array{user:?array,data:array,products:array,pagination:array}
+     */
+    public function getUserSubmissionsForOwner(
+        string $ownerType,
+        int $ownerId,
+        int $targetUserId,
+        int $page = 1,
+        int $perPage = 20,
+        int $productId = 0
+    ): array {
+        $page = max(1, $page);
+        $perPage = max(1, min(100, $perPage));
+        $offset = ($page - 1) * $perPage;
+        $ownerType = $ownerType === 'mediator' ? 'mediator' : 'company';
+
+        $userStmt = $this->getDb()->prepare(
+            "SELECT revo_user_id, revo_user_name, revo_user_email, revo_user_phone
+             FROM revo_users WHERE revo_user_id = :id LIMIT 1"
+        );
+        $userStmt->bindValue(':id', $targetUserId, PDO::PARAM_INT);
+        $userStmt->execute();
+        $user = $userStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+        $ownerClause = $ownerType === 'company'
+            ? 'p.company_id = :owner_id'
+            : 'promoter_ci.mediator_id = :owner_id';
+
+        $productClause = $productId > 0 ? ' AND p.id = :product_id' : '';
+        $fromWhere = "FROM revo_form_submission AS s
+            INNER JOIN revo_forms AS f ON f.id = s.form_id AND f.form_type = 1
+            INNER JOIN revo_products AS p ON p.id = f.product_id
+            INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status IN (0, 1, 2)
+            INNER JOIN revo_company AS c ON c.id = p.company_id
+            INNER JOIN revo_users AS u ON u.revo_user_id = s.user_id
+            LEFT JOIN revo_common_ids AS promoter_ci ON promoter_ci.unique_id = pp.common_id
+            LEFT JOIN revo_company AS promoter_company
+                ON promoter_company.id = promoter_ci.company_id AND promoter_ci.company_id > 0
+            LEFT JOIN revo_mediator AS promoter_mediator
+                ON promoter_mediator.id = promoter_ci.mediator_id AND promoter_ci.mediator_id > 0
+            LEFT JOIN revo_refund_submission AS rs
+                ON rs.submission_id = s.id
+                AND rs.id = (
+                    SELECT MAX(r2.id)
+                    FROM revo_refund_submission AS r2
+                    WHERE r2.submission_id = s.id
+                )
+            WHERE {$ownerClause}
+              AND s.user_id = :user_id{$productClause}";
+
+        $countStmt = $this->getDb()->prepare("SELECT COUNT(*) AS total {$fromWhere}");
+        $this->bindOwnerUserFilters($countStmt, $ownerId, $targetUserId, $productId);
+        $countStmt->execute();
+        $total = (int)($countStmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
+
+        $sql = "SELECT
+                s.id,
+                s.form_id,
+                s.promote_id,
+                s.user_id,
+                s.submission,
+                s.order_id,
+                s.order_amount AS product_price,
+                s.`less` AS less,
+                f.form_json,
+                s.created_on,
+                s.updated_on,
+                p.id AS product_id,
+                p.name AS product_name,
+                c.company_name,
+                u.revo_user_name,
+                u.revo_user_email,
+                u.revo_user_phone,
+                (SELECT COUNT(*) FROM revo_refund_submission WHERE submission_id = s.id) AS refund_submission_count,
+                COALESCE(rs.accept_status, 0) AS refund_accept_status,
+                CASE
+                    WHEN rs.id IS NULL THEN 'submitted'
+                    WHEN COALESCE(rs.accept_status, 0) = 1 THEN 'paid'
+                    WHEN COALESCE(rs.accept_status, 0) = 2 THEN 'rejected'
+                    ELSE 'under_review'
+                END AS status,
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN COALESCE(NULLIF(promoter_company.company_name, ''), promoter_company.alias, '')
+                    WHEN promoter_ci.mediator_id > 0 THEN COALESCE(NULLIF(promoter_mediator.mediator_name, ''), promoter_mediator.alias, '')
+                    ELSE ''
+                END AS promoted_by,
+                CASE
+                    WHEN promoter_ci.company_id > 0 THEN 'Company'
+                    WHEN promoter_ci.mediator_id > 0 THEN 'Mediator'
+                    ELSE ''
+                END AS promoter_type,
+                CASE
+                    WHEN promoter_ci.mediator_id > 0 THEN 'Via Mediator'
+                    WHEN promoter_ci.company_id > 0 THEN 'Direct'
+                    ELSE ''
+                END AS submission_channel
+            {$fromWhere}
+            ORDER BY p.name ASC, COALESCE(s.updated_on, s.created_on) DESC, s.id DESC
+            LIMIT :limit OFFSET :offset";
+
+        $stmt = $this->getDb()->prepare($sql);
+        $this->bindOwnerUserFilters($stmt, $ownerId, $targetUserId, $productId);
+        $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        $data = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+        $productsSql = "SELECT DISTINCT p.id, p.name
+            FROM revo_products AS p
+            INNER JOIN revo_forms AS f ON f.product_id = p.id AND f.form_type = 1
+            INNER JOIN revo_form_submission AS s ON s.form_id = f.id
+            INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status IN (0, 1, 2)
+            LEFT JOIN revo_common_ids AS promoter_ci ON promoter_ci.unique_id = pp.common_id
+            WHERE {$ownerClause} AND s.user_id = :user_id
+            ORDER BY p.name ASC";
+        $productsStmt = $this->getDb()->prepare($productsSql);
+        $productsStmt->bindValue(':owner_id', $ownerId, PDO::PARAM_INT);
+        $productsStmt->bindValue(':user_id', $targetUserId, PDO::PARAM_INT);
+        $productsStmt->execute();
+
+        return [
+            'user' => $user,
+            'data' => $data,
+            'products' => $productsStmt->fetchAll(PDO::FETCH_ASSOC) ?: [],
+            'pagination' => [
+                'page' => $page,
+                'per_page' => $perPage,
+                'total' => $total,
+                'total_pages' => $perPage > 0 ? (int)ceil($total / $perPage) : 0,
+            ],
+        ];
+    }
+
+    private function bindOwnerUserFilters(
+        \PDOStatement $stmt,
+        int $ownerId,
+        int $userId,
+        int $productId = 0
+    ): void {
+        $stmt->bindValue(':owner_id', $ownerId, PDO::PARAM_INT);
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        if ($productId > 0) {
+            $stmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        }
+    }
+
+    private function bindOrderIdFilter(\PDOStatement $stmt, string $orderId): void
+    {
+        if ($orderId === '') {
+            return;
+        }
+        $like = '%' . addcslashes(strtolower($orderId), '%_\\') . '%';
+        $stmt->bindValue(':order_id', $like, PDO::PARAM_STR);
+    }
+
+    private function bindPromotedByFilter(\PDOStatement $stmt, string $promotedBy): void
+    {
+        if ($promotedBy === '') {
+            return;
+        }
+        $like = '%' . addcslashes(strtolower($promotedBy), '%_\\') . '%';
+        $stmt->bindValue(':promoted_by', $like, PDO::PARAM_STR);
+    }
+
+    public function getAllByMediatorSubmissionsPaginated(
+        int $mediatorId,
+        int $page = 1,
+        int $perPage = 10,
+        int $productId = 0,
+        string $status = 'all',
+        string $search = '',
+        int $submissionId = 0
+    ): array {
+        $page = max(1, $page);
+        $perPage = max(1, min(100, $perPage));
+        $offset = ($page - 1) * $perPage;
+        $search = trim($search);
+        if (strlen($search) > 80) {
+            $search = substr($search, 0, 80);
+        }
+        $submissionId = max(0, $submissionId);
+
+        $allowedStatus = ['all', 'action', 'submitted', 'under_review', 'approved', 'rejected', 'paid'];
+        if (!in_array($status, $allowedStatus, true)) {
+            $status = 'all';
+        }
+
+        $productClause = $productId > 0 ? ' AND p.id = :product_id' : '';
+        $idClause = $submissionId > 0 ? ' AND s.id = :submission_id' : '';
+        // Only this mediator's actively promoted products can be reviewed here.
+        $fromWhere = "FROM revo_form_submission AS s
+            INNER JOIN revo_forms AS f ON f.id = s.form_id AND f.form_type = 1
+            INNER JOIN revo_products AS p ON p.id = f.product_id
+            INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status = 1
+            INNER JOIN revo_common_ids AS co ON co.unique_id = pp.common_id AND co.mediator_id = :mediator_id AND co.company_id = -1
+            INNER JOIN revo_company AS c ON c.id = p.company_id
+            INNER JOIN revo_users AS u ON u.revo_user_id = s.user_id
+            LEFT JOIN revo_refund_submission AS rs
+                ON rs.submission_id = s.id
+                AND rs.id = (
+                    SELECT MAX(r2.id)
+                    FROM revo_refund_submission AS r2
+                    WHERE r2.submission_id = s.id
+                )
+            WHERE 1 = 1{$productClause}{$idClause}";
+
+        $summarySql = "SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN rs.id IS NULL THEN 1 ELSE 0 END) AS submitted,
+                SUM(CASE WHEN rs.id IS NOT NULL AND COALESCE(rs.accept_status, 0) = 0 THEN 1 ELSE 0 END) AS under_review,
+                SUM(CASE WHEN COALESCE(rs.accept_status, 0) = 2 THEN 1 ELSE 0 END) AS rejected,
+                SUM(CASE WHEN COALESCE(rs.accept_status, 0) = 1 THEN 1 ELSE 0 END) AS paid
+            {$fromWhere}";
+        $summaryStmt = $this->getDb()->prepare($summarySql);
+        $this->bindMediatorSubmissionFilters($summaryStmt, $mediatorId, $productId, '', $submissionId);
+        $summaryStmt->execute();
+        $summary = $summaryStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        $statusClause = match ($status) {
+            'submitted' => ' AND rs.id IS NULL',
+            'under_review', 'action' => ' AND rs.id IS NOT NULL AND COALESCE(rs.accept_status, 0) = 0',
+            'rejected' => ' AND COALESCE(rs.accept_status, 0) = 2',
+            'paid' => ' AND COALESCE(rs.accept_status, 0) = 1',
+            'approved' => ' AND 1 = 0',
+            default => '',
+        };
+        $searchClause = $search !== ''
+            ? ' AND (CAST(s.id AS CHAR) LIKE :q_id OR u.revo_user_name LIKE :q_member OR p.name LIKE :q_product OR c.company_name LIKE :q_company)'
+            : '';
+
+        $filteredWhere = $fromWhere . $statusClause . $searchClause;
+        $countStmt = $this->getDb()->prepare("SELECT COUNT(*) AS total {$filteredWhere}");
+        $this->bindMediatorSubmissionFilters($countStmt, $mediatorId, $productId, $search, $submissionId);
+        $countStmt->execute();
+        $total = (int)($countStmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
+
+        $sql = "SELECT
+                s.id,
+                s.form_id,
+                s.promote_id,
+                s.user_id,
+                s.submission,
+                s.order_id,
+                s.order_amount AS product_price,
+                s.`less` AS less,
+                f.form_json,
+                s.created_on,
+                s.updated_on,
+                p.id AS product_id,
+                p.name AS product_name,
+                c.company_name,
+                u.revo_user_name,
+                u.revo_user_email,
+                (SELECT COUNT(*) FROM revo_refund_submission WHERE submission_id = s.id) AS refund_submission_count,
+                rs.id AS refund_submission_id,
+                rs.submission_text AS refund_submission,
+                COALESCE(rs.accept_status, 0) AS refund_accept_status,
+                COALESCE(rs.accept_reject_remark, '') AS refund_accept_reject_remark,
+                COALESCE(rs.accept_reject_screenshot, '') AS refund_screenshot,
+                CASE
+                    WHEN rs.id IS NULL THEN 'submitted'
+                    WHEN COALESCE(rs.accept_status, 0) = 1 THEN 'paid'
+                    WHEN COALESCE(rs.accept_status, 0) = 2 THEN 'rejected'
+                    ELSE 'under_review'
+                END AS status
+            {$filteredWhere}
+            ORDER BY COALESCE(s.updated_on, s.created_on) DESC, s.id DESC
+            LIMIT :limit OFFSET :offset";
+
+        $stmt = $this->getDb()->prepare($sql);
+        $this->bindMediatorSubmissionFilters($stmt, $mediatorId, $productId, $search, $submissionId);
+        $stmt->bindValue(':limit', $perPage, PDO::PARAM_INT);
+        $stmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+        $stmt->execute();
+        $data = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($data as &$submissionRow) {
+            $price = $this->numericAmount($submissionRow['product_price'] ?? null);
+            $less = $this->numericAmount($submissionRow['less'] ?? null);
+            $submissionRow['product_price'] = $price;
+            $submissionRow['less'] = $less;
+            // Refund amount = product amount − less (missing less treated as 0).
+            $submissionRow['expected_price'] = $price !== null
+                ? round($price - ($less ?? 0), 2)
+                : null;
+        }
+        unset($submissionRow);
+
+        $productsStmt = $this->getDb()->prepare(
+            "SELECT DISTINCT p.id, p.name
+            FROM revo_products AS p
+            INNER JOIN revo_forms AS f ON f.product_id = p.id AND f.form_type = 1
+            INNER JOIN revo_form_submission AS s ON s.form_id = f.id
+            INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status = 1
+            INNER JOIN revo_common_ids AS co ON co.unique_id = pp.common_id AND co.mediator_id = :mediator_id AND co.company_id = -1
+            ORDER BY p.name ASC"
+        );
+        $productsStmt->bindValue(':mediator_id', $mediatorId, PDO::PARAM_INT);
+        $productsStmt->execute();
+
+        return [
+            'data' => $data,
+            'products' => $productsStmt->fetchAll(PDO::FETCH_ASSOC) ?: [],
+            'counts' => [
+                'submitted' => (int)($summary['submitted'] ?? 0),
+                'under_review' => (int)($summary['under_review'] ?? 0),
+                'approved' => 0,
+                'rejected' => (int)($summary['rejected'] ?? 0),
+                'paid' => (int)($summary['paid'] ?? 0),
+            ],
+            'pagination' => [
+                'page' => $page,
+                'per_page' => $perPage,
+                'total' => $total,
+                'total_pages' => $perPage > 0 ? (int)ceil($total / $perPage) : 0,
+            ],
+        ];
+    }
+
+    private function bindMediatorSubmissionFilters(
+        \PDOStatement $stmt,
+        int $mediatorId,
+        int $productId,
+        string $search = '',
+        int $submissionId = 0
+    ): void {
+        $stmt->bindValue(':mediator_id', $mediatorId, PDO::PARAM_INT);
+        if ($productId > 0) {
+            $stmt->bindValue(':product_id', $productId, PDO::PARAM_INT);
+        }
+        if ($submissionId > 0) {
+            $stmt->bindValue(':submission_id', $submissionId, PDO::PARAM_INT);
         }
         if ($search !== '') {
             $like = '%' . $search . '%';
@@ -378,6 +1016,22 @@ class RevoFormSubmission extends Model
         $now = date('Y-m-d H:i:s');
         $updatedBy = $data['updated_by'] ?? $data['created_by'];
         $fixed = $this->fixedSubmissionColumns((string)$data['submission']);
+        $orderId = isset($fixed['order_id']) ? trim((string)$fixed['order_id']) : '';
+        if ($orderId === '') {
+            return [
+                'status' => false,
+                'error' => 400,
+                'message' => 'Order Id is required',
+            ];
+        }
+        $fixed['order_id'] = $orderId;
+        if ($this->orderIdExistsForForm((int)$data['form_id'], $orderId)) {
+            return [
+                'status' => false,
+                'error' => 409,
+                'message' => 'A submission with this Order Id already exists',
+            ];
+        }
 
         $sql = "INSERT INTO {$this->table} (
                     form_id,
@@ -418,7 +1072,8 @@ class RevoFormSubmission extends Model
             $this->bindNullableString($stmt, ':order_amount', $fixed['order_amount']);
             $this->bindNullableString($stmt, ':reviewer_name', $fixed['reviewer_name']);
             $this->bindNullableString($stmt, ':deal_type', $fixed['deal_type']);
-            $this->bindNullableString($stmt, ':less', $fixed['less']);
+            $promoteLess = $this->lessFromPromote((int)$data['promote_id']);
+            $this->bindNullableString($stmt, ':less', $promoteLess);
             $stmt->bindValue(':user_id', (int)$data['user_id'], PDO::PARAM_INT);
             $stmt->bindValue(':updated_on', $now, PDO::PARAM_STR);
             $stmt->bindValue(':updated_by', (int)$updatedBy, PDO::PARAM_INT);
@@ -452,7 +1107,188 @@ class RevoFormSubmission extends Model
     }
 
     /**
+     * Company or mediator who promoted this submission.
+     *
+     * @return array{Promoted By:string,Promoter Type:string}
+     */
+    public function promoterColumns(int $submissionId): array
+    {
+        $empty = ['Promoted By' => '', 'Promoter Type' => ''];
+        if ($submissionId <= 0) {
+            return $empty;
+        }
+
+        $sql = "SELECT ci.company_id, ci.mediator_id,
+                       c.company_name, c.alias AS company_alias,
+                       m.mediator_name, m.alias AS mediator_alias
+                FROM revo_form_submission AS s
+                INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id
+                LEFT JOIN revo_common_ids AS ci ON ci.unique_id = pp.common_id
+                LEFT JOIN revo_company AS c ON c.id = ci.company_id
+                LEFT JOIN revo_mediator AS m ON m.id = ci.mediator_id
+                WHERE s.id = :id
+                LIMIT 1";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':id', $submissionId, PDO::PARAM_INT);
+        $stmt->execute();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        if (!$row) {
+            return $empty;
+        }
+
+        $companyId = (int)($row['company_id'] ?? 0);
+        if ($companyId === -1) {
+            $name = trim((string)($row['mediator_name'] ?? ''));
+            if ($name === '') {
+                $name = trim((string)($row['mediator_alias'] ?? ''));
+            }
+            return ['Promoted By' => $name, 'Promoter Type' => 'Mediator'];
+        }
+
+        $name = trim((string)($row['company_name'] ?? ''));
+        if ($name === '') {
+            $name = trim((string)($row['company_alias'] ?? ''));
+        }
+        return ['Promoted By' => $name, 'Promoter Type' => $name === '' ? '' : 'Company'];
+    }
+
+    /**
+     * Sheets that should receive this submission.
+     * The promotion used for the entry gets the row.
+     * A mediator entry is also copied onto the company promotion sheet.
+     *
+     * @return list<string>
+     */
+    public function googleSheetUrlsForSubmission(int $submissionId): array
+    {
+        if ($submissionId <= 0) {
+            return [];
+        }
+
+        $sql = "SELECT
+                    pp.googlesheet_url AS promote_sheet,
+                    company_pp.googlesheet_url AS company_sheet,
+                    p.googlesheet_url AS product_sheet,
+                    co.company_id AS promoter_company_id
+                FROM revo_form_submission AS s
+                INNER JOIN revo_forms AS f ON f.id = s.form_id
+                INNER JOIN revo_products AS p ON p.id = f.product_id
+                LEFT JOIN revo_products_promote AS pp ON pp.id = s.promote_id
+                LEFT JOIN revo_common_ids AS co ON co.unique_id = pp.common_id
+                LEFT JOIN revo_common_ids AS company_co
+                    ON company_co.company_id = p.company_id AND company_co.mediator_id = -1
+                LEFT JOIN revo_products_promote AS company_pp
+                    ON company_pp.product_id = p.id AND company_pp.common_id = company_co.unique_id
+                WHERE s.id = :id
+                LIMIT 1";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':id', $submissionId, PDO::PARAM_INT);
+        $stmt->execute();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+        $urls = [];
+        $productSheet = trim((string)($row['product_sheet'] ?? ''));
+        $promoteSheet = trim((string)($row['promote_sheet'] ?? ''));
+        $companySheet = trim((string)($row['company_sheet'] ?? ''));
+        if ($companySheet === '') {
+            $companySheet = $productSheet;
+        }
+
+        $isCompanyPromotion = (int)($row['promoter_company_id'] ?? 0) > 0;
+
+        if ($isCompanyPromotion) {
+            // Company promote: own sheet, else product sheet from create.
+            if ($promoteSheet === '') {
+                $promoteSheet = $productSheet;
+            }
+            if ($promoteSheet !== '') {
+                $urls[] = $promoteSheet;
+            }
+        } else {
+            // Mediator promote: always write their own sheet when set.
+            // Also copy onto the company sheet (product sheet if company promote has none).
+            if ($promoteSheet !== '') {
+                $urls[] = $promoteSheet;
+            }
+            if ($companySheet !== '' && !in_array($companySheet, $urls, true)) {
+                $urls[] = $companySheet;
+            }
+            // If mediator never saved a sheet, still land on the company/product sheet.
+            if ($urls === [] && $productSheet !== '') {
+                $urls[] = $productSheet;
+            }
+        }
+
+        return $urls;
+    }
+
+    /**
+     * Write the promoter onto an existing Google Sheet row.
+     */
+    public function syncPromoterToGoogleSheet(int $submissionId): void
+    {
+        try {
+            $sheets = new GoogleSheetsService();
+            foreach ($this->googleSheetUrlsForSubmission($submissionId) as $sheetUrl) {
+                if (!$sheets->isEnabled($sheetUrl)) {
+                    continue;
+                }
+                $result = $sheets->updateRefundByEncodedFormId(
+                    $sheets->encodeFormId($submissionId),
+                    [],
+                    ['columns' => $this->promoterColumns($submissionId)],
+                    $sheetUrl
+                );
+                if (empty($result['status'])) {
+                    error_log('Google Sheet promoter update failed: ' . ($result['message'] ?? 'unknown error'));
+                }
+            }
+        } catch (\Throwable $e) {
+            error_log('Google Sheet promoter sync failed: ' . $e->getMessage());
+        }
+    }
+
+    /**
      * Push a submission row to the product's Google Sheet (never blocks DB create).
+     */
+    /**
+     * Write a full copy of a submission to the sheet.
+     * Modes: append | fill_empty (new refund) | replace_pending (accept/reject).
+     *
+     * @param array<string,string> $extraFields
+     * @param 'append'|'fill_empty'|'replace_pending' $sheetMode
+     */
+    public function appendSheetLog(
+        int $submissionId,
+        array $extraFields = [],
+        string $sheetMode = 'append'
+    ): void {
+        $sql = "SELECT id, form_id, submission, user_id, created_on
+                FROM {$this->table}
+                WHERE id = :id
+                LIMIT 1";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':id', $submissionId, PDO::PARAM_INT);
+        $stmt->execute();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return;
+        }
+
+        $this->syncSubmissionToGoogleSheet(
+            (int)$row['id'],
+            (int)$row['form_id'],
+            (string)($row['submission'] ?? ''),
+            (int)$row['user_id'],
+            (string)($row['created_on'] ?? date('Y-m-d H:i:s')),
+            'form',
+            $extraFields,
+            $sheetMode
+        );
+    }
+
+    /**
+     * @param 'append'|'fill_empty'|'replace_pending' $sheetMode
      */
     private function syncSubmissionToGoogleSheet(
         int $submissionId,
@@ -460,14 +1296,20 @@ class RevoFormSubmission extends Model
         string $submissionJson,
         int $userId,
         string $createdOn,
-        string $type
+        string $type,
+        array $extraFields = [],
+        string $sheetMode = 'append'
     ): void {
         try {
             $sheets = new GoogleSheetsService();
 
-            $formSql = "SELECT f.id, f.form_name, f.form_json, f.form_type, p.googlesheet_url
+            $sheetUrls = $this->googleSheetUrlsForSubmission($submissionId);
+            if ($sheetUrls === []) {
+                return;
+            }
+
+            $formSql = "SELECT f.id, f.form_name, f.form_json, f.form_type
                         FROM revo_forms AS f
-                        LEFT JOIN revo_products AS p ON p.id = f.product_id
                         WHERE f.id = :id
                         LIMIT 1";
             $formStmt = $this->getDb()->prepare($formSql);
@@ -475,17 +1317,29 @@ class RevoFormSubmission extends Model
             $formStmt->execute();
             $form = $formStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
-            $sheetUrl = trim((string)($form['googlesheet_url'] ?? ''));
-            if ($sheetUrl === '' || !$sheets->isEnabled($sheetUrl)) {
-                return;
-            }
-
             $userSql = "SELECT revo_user_name, revo_user_email, revo_user_phone
                         FROM revo_users WHERE revo_user_id = :id LIMIT 1";
             $userStmt = $this->getDb()->prepare($userSql);
             $userStmt->bindValue(':id', $userId, PDO::PARAM_INT);
             $userStmt->execute();
             $user = $userStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+            // Less is promote-specific (not a form field). Prefer the stamped submission value.
+            $amountSql = "SELECT s.promote_id, s.order_amount, s.`less`,
+                                 COALESCE(s.`less`, pp.less, p.less) AS promote_less
+                          FROM {$this->table} AS s
+                          LEFT JOIN revo_products_promote AS pp ON pp.id = s.promote_id
+                          LEFT JOIN revo_products AS p ON p.id = (
+                              SELECT f2.product_id FROM revo_forms AS f2 WHERE f2.id = s.form_id LIMIT 1
+                          )
+                          WHERE s.id = :id
+                          LIMIT 1";
+            $amountStmt = $this->getDb()->prepare($amountSql);
+            $amountStmt->bindValue(':id', $submissionId, PDO::PARAM_INT);
+            $amountStmt->execute();
+            $amountRow = $amountStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+            $lessAmount = $this->numericAmount($amountRow['promote_less'] ?? $amountRow['less'] ?? null);
+            $lessText = $lessAmount !== null ? (string)$lessAmount : '';
 
             $heads = $sheets->fieldHeadsFromFormJson((string)($form['form_json'] ?? '[]'));
             $submissionData = $this->decodeJsonMap($submissionJson);
@@ -506,7 +1360,48 @@ class RevoFormSubmission extends Model
                 }
             }
 
-            $sheets->appendSubmission([
+            $productPrice = $this->numericAmount($amountRow['order_amount'] ?? null);
+            if ($productPrice === null) {
+                foreach ($fieldValues as $label => $value) {
+                    $normalized = strtolower(trim((string)$label));
+                    if (
+                        $normalized === 'order amount'
+                        || $normalized === 'order amt'
+                        || $normalized === 'product price'
+                        || $normalized === 'product amount'
+                    ) {
+                        $productPrice = $this->numericAmount($value);
+                        if ($productPrice !== null) {
+                            break;
+                        }
+                    }
+                }
+            }
+            $productPriceText = $productPrice !== null ? (string)$productPrice : '';
+            $expectedRefund = $productPrice !== null
+                ? round($productPrice - ($lessAmount ?? 0), 2)
+                : null;
+            $expectedRefundText = $expectedRefund !== null ? (string)$expectedRefund : '';
+
+            // Always write promote-id Less (overrides any leftover form Less).
+            $fieldValues['Less'] = $lessText;
+            $fieldValues['Product Price'] = $productPriceText;
+            $fieldValues['Expected Refund Amount'] = $expectedRefundText;
+
+            $fieldValues = array_merge(
+                $fieldValues,
+                (new RevoRefundSubmission($this->getDb()))->defaultBankColumns($userId),
+                $extraFields
+            );
+            // Keep amount columns after extraFields merge.
+            $fieldValues['Product Price'] = $productPriceText;
+            $fieldValues['Less'] = $lessText;
+            $fieldValues['Expected Refund Amount'] = $expectedRefundText;
+            unset($fieldValues['Expected price'], $fieldValues['Expected Price']);
+
+            $promoter = $this->promoterColumns($submissionId);
+
+            $payload = [
                 'submission_id' => $submissionId,
                 'type' => $type,
                 'form_id' => $formId,
@@ -515,13 +1410,59 @@ class RevoFormSubmission extends Model
                 'user_email' => (string)($user['revo_user_email'] ?? ''),
                 'user_phone' => (string)($user['revo_user_phone'] ?? ''),
                 'created_on' => $createdOn,
-            ], $fieldValues, $sheetUrl);
+                'promoted_by' => $promoter['Promoted By'],
+                'promoter_type' => $promoter['Promoter Type'],
+                'product_price' => $productPriceText,
+                'less' => $lessText,
+                'expected_refund_amount' => $expectedRefundText,
+            ];
+            foreach ($sheetUrls as $sheetUrl) {
+                if (!$sheets->isEnabled($sheetUrl)) {
+                    continue;
+                }
+                $result = ['status' => false, 'message' => 'not attempted'];
+                $attempts = 3;
+                for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+                    if ($sheetMode === 'replace_pending') {
+                        $result = $sheets->replacePendingSubmission($payload, $fieldValues, $sheetUrl);
+                    } elseif ($sheetMode === 'fill_empty') {
+                        $result = $sheets->fillEmptyRefundStatusOrAppend($payload, $fieldValues, $sheetUrl);
+                    } else {
+                        $result = $sheets->appendSubmission($payload, $fieldValues, $sheetUrl);
+                    }
+                    if (!empty($result['status'])) {
+                        break;
+                    }
+                    $msg = (string)($result['message'] ?? '');
+                    $transient = stripos($msg, 'curl') !== false
+                        || stripos($msg, 'resolve host') !== false
+                        || stripos($msg, 'timed out') !== false
+                        || stripos($msg, 'connection') !== false;
+                    if (!$transient || $attempt >= $attempts) {
+                        break;
+                    }
+                    usleep(400000 * $attempt);
+                }
+                if (empty($result['status'])) {
+                    error_log(
+                        'Google Sheet submission '
+                        . $sheetMode
+                        . ' failed for '
+                        . $sheetUrl
+                        . ': '
+                        . ($result['message'] ?? 'unknown error')
+                    );
+                }
+            }
         } catch (\Throwable $e) {
-            // Keep form submit successful even if Sheets fails.
+            error_log('Google Sheet submission sync failed: ' . $e->getMessage());
         }
     }
 
-    public function update(int $id, array $data): bool
+    /**
+     * @return bool|array{status:false,error:int,message:string}
+     */
+    public function update(int $id, array $data)
     {
         $fields = [];
         $params = [':id' => $id];
@@ -542,6 +1483,25 @@ class RevoFormSubmission extends Model
 
         if (array_key_exists('submission', $data)) {
             $fixed = $this->fixedSubmissionColumns((string)$data['submission']);
+            $orderId = isset($fixed['order_id']) ? trim((string)$fixed['order_id']) : '';
+            if ($orderId === '') {
+                return [
+                    'status' => false,
+                    'error' => 400,
+                    'message' => 'Order Id is required',
+                ];
+            }
+            $fixed['order_id'] = $orderId;
+            $formId = array_key_exists('form_id', $data)
+                ? (int)$data['form_id']
+                : (int)($this->getById($id)['form_id'] ?? 0);
+            if ($this->orderIdExistsForForm($formId, $orderId, $id)) {
+                return [
+                    'status' => false,
+                    'error' => 409,
+                    'message' => 'A submission with this Order Id already exists',
+                ];
+            }
             foreach ($fixed as $column => $value) {
                 $fields[] = "`{$column}` = :fixed_{$column}";
                 $params[":fixed_{$column}"] = $value;
@@ -556,9 +1516,19 @@ class RevoFormSubmission extends Model
         $params[':updated_on'] = date('Y-m-d H:i:s');
 
         $sql = "UPDATE {$this->table} SET " . implode(', ', $fields) . " WHERE id = :id";
-        $stmt = $this->getDb()->prepare($sql);
-
-        return $stmt->execute($params);
+        try {
+            $stmt = $this->getDb()->prepare($sql);
+            return $stmt->execute($params);
+        } catch (PDOException $e) {
+            if ($e->getCode() === '23000') {
+                return [
+                    'status' => false,
+                    'error' => 409,
+                    'message' => 'A submission with this Order Id already exists',
+                ];
+            }
+            return false;
+        }
     }
 
     public function getAllByUserSubmissions(int $userId, int $promote_id, int $form_type = 1): array
@@ -611,11 +1581,21 @@ class RevoFormSubmission extends Model
                     COALESCE(rs.submission_text, '') as refund_submission_text,
                     COALESCE(rs.accept_status, 0) as refund_accept_status,
                     COALESCE(rs.accept_reject_remark, '') as refund_accept_reject_remark,
-                    COALESCE(rs.accept_reject_screenshot, '') as refund_accept_reject_screenshot
+                    COALESCE(rs.accept_reject_screenshot, '') as refund_accept_reject_screenshot,
+                    p.name AS product_name,
+                    c.company_name,
+                    CASE
+                        WHEN rs.id IS NULL THEN 'submitted'
+                        WHEN COALESCE(rs.accept_status, 0) = 1 THEN 'paid'
+                        WHEN COALESCE(rs.accept_status, 0) = 2 THEN 'rejected'
+                        ELSE 'under_review'
+                    END AS status
                     
                 FROM {$this->table} AS s
                 INNER JOIN revo_users AS u ON s.user_id = u.revo_user_id
                 INNER JOIN revo_forms AS f ON s.form_id = f.id
+                LEFT JOIN revo_products AS p ON p.id = f.product_id
+                LEFT JOIN revo_company AS c ON c.id = p.company_id
                 LEFT JOIN revo_refund_submission AS rs ON s.id = rs.submission_id
                 WHERE s.promote_id = :promote_id
                 AND s.user_id = :user_id
@@ -663,10 +1643,87 @@ class RevoFormSubmission extends Model
         return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
     }
 
+    /**
+     * Submissions for one user on one promote link (company or mediator).
+     */
+    public function getByFormIdUserIdAndPromoteId(int $formId, int $userId, int $promoteId): array
+    {
+        $sql = "SELECT * FROM {$this->table}
+                WHERE form_id = :form_id AND user_id = :user_id AND promote_id = :promote_id";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':form_id', $formId, PDO::PARAM_INT);
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue(':promote_id', $promoteId, PDO::PARAM_INT);
+        $stmt->execute();
+        return $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    public function countByFormIdUserIdAndPromoteId(int $formId, int $userId, int $promoteId): int
+    {
+        $sql = "SELECT COUNT(*) AS total FROM {$this->table}
+                WHERE form_id = :form_id AND user_id = :user_id AND promote_id = :promote_id";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':form_id', $formId, PDO::PARAM_INT);
+        $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $stmt->bindValue(':promote_id', $promoteId, PDO::PARAM_INT);
+        $stmt->execute();
+        return (int)($stmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
+    }
+
+    public function countByFormId(int $formId): int
+    {
+        $sql = "SELECT COUNT(*) AS total FROM {$this->table} WHERE form_id = :form_id";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':form_id', $formId, PDO::PARAM_INT);
+        $stmt->execute();
+        return (int)($stmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
+    }
+
+    public function countByPromoteId(int $promoteId): int
+    {
+        if ($promoteId <= 0) {
+            return 0;
+        }
+        $sql = "SELECT COUNT(*) AS total FROM {$this->table} WHERE promote_id = :promote_id";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':promote_id', $promoteId, PDO::PARAM_INT);
+        $stmt->execute();
+        return (int)($stmt->fetch(PDO::FETCH_ASSOC)['total'] ?? 0);
+    }
+
+    /**
+     * Same Order Id cannot be submitted twice for the same product form.
+     * Resubmissions are allowed when the Order Id differs.
+     */
+    public function orderIdExistsForForm(int $formId, string $orderId, ?int $exceptSubmissionId = null): bool
+    {
+        $orderId = trim($orderId);
+        if ($formId <= 0 || $orderId === '') {
+            return false;
+        }
+
+        $sql = "SELECT 1 FROM {$this->table}
+                WHERE form_id = :form_id AND LOWER(TRIM(order_id)) = LOWER(:order_id)";
+        if ($exceptSubmissionId !== null && $exceptSubmissionId > 0) {
+            $sql .= ' AND id <> :except_id';
+        }
+        $sql .= ' LIMIT 1';
+
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':form_id', $formId, PDO::PARAM_INT);
+        $stmt->bindValue(':order_id', $orderId, PDO::PARAM_STR);
+        if ($exceptSubmissionId !== null && $exceptSubmissionId > 0) {
+            $stmt->bindValue(':except_id', $exceptSubmissionId, PDO::PARAM_INT);
+        }
+        $stmt->execute();
+
+        return (bool)$stmt->fetchColumn();
+    }
+
 
     public function getExcel(int $formId): array
     {
-        $formSql = "SELECT id, product_id, form_json
+        $formSql = "SELECT id, product_id, form_name, form_json
                 FROM revo_forms
                 WHERE id = :form_id
                 LIMIT 1";
@@ -704,6 +1761,8 @@ class RevoFormSubmission extends Model
                     s.form_id,
                     s.promote_id,
                     s.submission,
+                    s.order_amount,
+                    s.`less`,
                     s.user_id,
                     s.created_on,
                     s.updated_on,
@@ -748,7 +1807,8 @@ class RevoFormSubmission extends Model
                         accept_status,
                         accept_reject_remark,
                         accept_reject_screenshot,
-                        created_on
+                        created_on,
+                        updated_on
                     FROM revo_refund_submission
                     WHERE submission_id IN ({$inClause})
                     ORDER BY id ASC";
@@ -785,13 +1845,44 @@ class RevoFormSubmission extends Model
         // UTF-8 BOM so Excel opens CSV as a table correctly
         fwrite($handle, "\xEF\xBB\xBF");
 
-        $metaHeaders = ['Submission ID', 'User Name', 'User Email', 'User Phone', 'Created On', 'Bank Name', 'Bank Account No', 'Bank Holder Name', 'Bank IFSC', 'UPI', 'UPI Display Name'];
+        // Same column order as GoogleSheetsService::META_HEADERS, then form fields,
+        // then bank columns, then refund fields appended the way the sheet does.
+        $sheets = new GoogleSheetsService();
+        $formName = (string)($formRow['form_name'] ?? '');
+        $metaHeaders = [
+            'Form ID',
+            'Form Name',
+            'User Name',
+            'User Email',
+            'User Phone',
+            'Created On',
+            'Promoted By',
+            'Promoter Type',
+            'Product Price',
+            'Less',
+            'Expected Refund Amount',
+        ];
+        $bankHeaders = [
+            'Bank Name',
+            'Bank Account No',
+            'Bank Holder Name',
+            'Bank IFSC',
+            'UPI',
+            'UPI Display Name',
+        ];
         $submissionHeaders = array_map(static fn(array $h) => $h['label'], $fieldHeads);
-        $refundMetaHeaders = ['Refund Status', 'Refund Remark', 'Refund Screenshot', 'Refund Created On'];
         $refundValueHeaders = array_map(static fn(array $h) => 'Refund: ' . $h['label'], $refundFieldHeads);
-        $headers = array_merge($metaHeaders, $submissionHeaders, $refundMetaHeaders, $refundValueHeaders);
+        $refundMetaHeaders = [
+            'Refund Status',
+            'Refund Remark',
+            'Refund Screenshot',
+            'Refund Created On',
+            'Logged On',
+        ];
+        $headers = array_merge($metaHeaders, $submissionHeaders, $bankHeaders, $refundValueHeaders, $refundMetaHeaders);
         fputcsv($handle, $headers);
 
+        $refundModel = new RevoRefundSubmission($this->getDb());
         foreach ($rows as $row) {
             $submissionId = (int)($row['id'] ?? 0);
             $submissionData = $this->decodeJsonMap((string)($row['submission'] ?? ''));
@@ -800,57 +1891,72 @@ class RevoFormSubmission extends Model
             $refundData = $hasRefund
                 ? $this->decodeJsonMap((string)($refund['submission_text'] ?? ''))
                 : [];
+            $promoter = $this->promoterColumns($submissionId);
+            $bank = $refundModel->defaultBankColumns((int)($row['user_id'] ?? 0));
+
+            $productPrice = $this->numericAmount($row['order_amount'] ?? $row['product_price'] ?? null);
+            $lessAmount = $this->numericAmount($row['less'] ?? null);
+            $expectedRefund = $productPrice !== null
+                ? round($productPrice - ($lessAmount ?? 0), 2)
+                : null;
 
             $csvRow = [
-                $submissionId,
-                $row['revo_user_name'] ?? '',
-                $row['revo_user_email'] ?? '',
-                $row['revo_user_phone'] ?? '',
-                $row['created_on'] ?? '',
+                $sheets->encodeFormId($submissionId),
+                $formName,
+                (string)($row['revo_user_name'] ?? ''),
+                (string)($row['revo_user_email'] ?? ''),
+                (string)($row['revo_user_phone'] ?? ''),
+                (string)($row['created_on'] ?? ''),
+                $promoter['Promoted By'],
+                $promoter['Promoter Type'],
+                $productPrice !== null ? (string)$productPrice : '',
+                $lessAmount !== null ? (string)$lessAmount : '',
+                $expectedRefund !== null ? (string)$expectedRefund : '',
             ];
-
-            //print_r($row);
-            //GET BANK AND UP DETAILS
-            $bankModel = new RevoUserBank($this->getDb());
-            $bank = $bankModel->getByUserId($row['user_id']);
-            if($bank){
-                $csvRow[] = $bank['revo_user_bank_name'];
-                $csvRow[] = $bank['revo_back_account_no'];
-                $csvRow[] = $bank['revo_bank_holder_name'];
-                $csvRow[] = $bank['revo_bank_ifsc'];
-                $csvRow[] = $bank['revo_user_upi'];
-                $csvRow[] = $bank['revo_upi_display_name'];
-            }else{
-                $csvRow[] = '';
-                $csvRow[] = '';
-                $csvRow[] = '';
-                $csvRow[] = '';
-                $csvRow[] = '';
-                $csvRow[] = '';
-            }
 
             foreach ($fieldHeads as $fieldHead) {
                 $csvRow[] = $this->getFieldValue($submissionData, $fieldHead['id']);
             }
 
-            $screenshot = (string)($refund['accept_reject_screenshot'] ?? '');
-            $screenshotUrl = '';
-            if ($screenshot !== '') {
-                if (preg_match('#^https?://#i', $screenshot)) {
-                    $screenshotUrl = $screenshot;
-                } else {
-                    $screenshotUrl = rtrim(UPLOAD_URL, '/') . '/refunds/' . ltrim($screenshot, '/');
-                }
+            foreach ($bankHeaders as $bankHeader) {
+                $csvRow[] = (string)($bank[$bankHeader] ?? '');
             }
-
-            $csvRow[] = $this->formatRefundStatus($hasRefund ? (int)$refund['accept_status'] : null);
-            $csvRow[] = (string)($refund['accept_reject_remark'] ?? '');
-            $csvRow[] = $screenshotUrl;
-            $csvRow[] = (string)($refund['created_on'] ?? '');
 
             foreach ($refundFieldHeads as $fieldHead) {
                 $csvRow[] = $this->getFieldValue($refundData, $fieldHead['id']);
             }
+
+            $screenshotUrl = '';
+            $refundStatus = '';
+            $refundRemark = '';
+            $refundCreatedOn = '';
+            $loggedOn = '';
+            if ($hasRefund) {
+                $screenshot = (string)($refund['accept_reject_screenshot'] ?? '');
+                if ($screenshot !== '') {
+                    if (preg_match('#^https?://#i', $screenshot)) {
+                        $screenshotUrl = $screenshot;
+                    } else {
+                        $screenshotUrl = rtrim(UPLOAD_URL, '/') . '/refunds/' . ltrim($screenshot, '/');
+                    }
+                }
+                $status = (int)($refund['accept_status'] ?? 0);
+                $refundStatus = $status === 1 ? 'Accepted' : ($status === 2 ? 'Rejected' : 'Pending');
+                $refundRemark = (string)($refund['accept_reject_remark'] ?? '');
+                $refundCreatedOn = (string)($refund['created_on'] ?? '');
+                if ($status === 1 || $status === 2) {
+                    $loggedOn = (string)($refund['updated_on'] ?? '');
+                    if ($loggedOn === '') {
+                        $loggedOn = $refundCreatedOn;
+                    }
+                }
+            }
+
+            $csvRow[] = $refundStatus;
+            $csvRow[] = $refundRemark;
+            $csvRow[] = $screenshotUrl;
+            $csvRow[] = $refundCreatedOn;
+            $csvRow[] = $loggedOn;
 
             fputcsv($handle, $csvRow);
         }
@@ -970,6 +2076,38 @@ class RevoFormSubmission extends Model
         return null;
     }
 
+    private function lessFromPromote(int $promoteId): ?string
+    {
+        if ($promoteId <= 0) {
+            return null;
+        }
+        // Prefer this promote's own less; only fall back when that promote has none.
+        $sql = "SELECT COALESCE(pp.less, (
+                    SELECT company_pp.less
+                    FROM revo_products_promote AS company_pp
+                    INNER JOIN revo_common_ids AS company_co
+                        ON company_co.unique_id = company_pp.common_id
+                        AND company_co.company_id = p.company_id
+                        AND company_co.mediator_id = -1
+                    WHERE company_pp.product_id = pp.product_id
+                      AND company_pp.less IS NOT NULL
+                    ORDER BY company_pp.id DESC
+                    LIMIT 1
+                ), p.less) AS less
+                FROM revo_products_promote AS pp
+                INNER JOIN revo_products AS p ON p.id = pp.product_id
+                WHERE pp.id = :id
+                LIMIT 1";
+        $stmt = $this->getDb()->prepare($sql);
+        $stmt->bindValue(':id', $promoteId, PDO::PARAM_INT);
+        $stmt->execute();
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$row || $row['less'] === null || $row['less'] === '') {
+            return null;
+        }
+        return (string)$row['less'];
+    }
+
     private function bindNullableString(\PDOStatement $stmt, string $name, ?string $value): void
     {
         if ($value === null || $value === '') {
@@ -1027,4 +2165,5 @@ class RevoFormSubmission extends Model
             default => 'Pending',
         };
     }
+
 }
