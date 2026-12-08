@@ -51,6 +51,8 @@ class RevoOrderHistory extends Model
                     s.promote_id,
                     s.submission,
                     s.user_id,
+                    s.order_amount,
+                    s.`less` AS submission_less,
                     s.created_on AS submission_created_on,
                     s.updated_on AS submission_updated_on,
                     p.id AS product_id,
@@ -58,11 +60,15 @@ class RevoOrderHistory extends Model
                     p.photo AS product_photo,
                     p.status AS product_status,
                     p.order_limit AS product_order_limit,
+                    p.company_id AS product_company_id,
+                    COALESCE(pc.company_name, pc.alias, '') AS company_name,
                     b.id AS brand_id,
                     b.brand_name,
                     f.form_name,
+                    f.form_json,
                     pp.status AS promote_status,
                     pp.common_id AS promote_common_id,
+                    COALESCE(pp.less, p.less) AS promote_less,
                     {$this->promoterSelectSql()},
                     rs.id AS refund_id,
                     rs.submission_text AS refund_submission_text,
@@ -70,7 +76,14 @@ class RevoOrderHistory extends Model
                     rs.accept_reject_remark AS refund_remark,
                     rs.accept_reject_screenshot AS refund_image,
                     rs.created_on AS refund_created_on,
-                    rs.updated_on AS refund_updated_on
+                    rs.updated_on AS refund_updated_on,
+                    (
+                        SELECT rf.form_json
+                        FROM revo_forms AS rf
+                        WHERE rf.product_id = p.id AND rf.status = 1 AND rf.form_type = 2
+                        ORDER BY rf.id DESC
+                        LIMIT 1
+                    ) AS refund_form_json
                 {$from}
                 {$listWhere}
                 ORDER BY s.id DESC
@@ -105,6 +118,8 @@ class RevoOrderHistory extends Model
                     s.promote_id,
                     s.submission,
                     s.user_id,
+                    s.order_amount,
+                    s.`less` AS submission_less,
                     s.created_on AS submission_created_on,
                     s.updated_on AS submission_updated_on,
                     p.id AS product_id,
@@ -112,11 +127,15 @@ class RevoOrderHistory extends Model
                     p.photo AS product_photo,
                     p.status AS product_status,
                     p.order_limit AS product_order_limit,
+                    p.company_id AS product_company_id,
+                    COALESCE(pc.company_name, pc.alias, '') AS company_name,
                     b.id AS brand_id,
                     b.brand_name,
                     f.form_name,
+                    f.form_json,
                     pp.status AS promote_status,
                     pp.common_id AS promote_common_id,
+                    COALESCE(pp.less, p.less) AS promote_less,
                     {$this->promoterSelectSql()},
                     rs.id AS refund_id,
                     rs.submission_text AS refund_submission_text,
@@ -124,10 +143,18 @@ class RevoOrderHistory extends Model
                     rs.accept_reject_remark AS refund_remark,
                     rs.accept_reject_screenshot AS refund_image,
                     rs.created_on AS refund_created_on,
-                    rs.updated_on AS refund_updated_on
+                    rs.updated_on AS refund_updated_on,
+                    (
+                        SELECT rf.form_json
+                        FROM revo_forms AS rf
+                        WHERE rf.product_id = p.id AND rf.status = 1 AND rf.form_type = 2
+                        ORDER BY rf.id DESC
+                        LIMIT 1
+                    ) AS refund_form_json
                 FROM {$this->submissionTable} AS s
                 INNER JOIN revo_forms AS f ON s.form_id = f.id AND f.form_type = 1
                 INNER JOIN revo_products AS p ON f.product_id = p.id
+                LEFT JOIN revo_company AS pc ON pc.id = p.company_id
                 INNER JOIN revo_brands AS b ON p.brand_id = b.id
                 INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status IN (0, 1, 2)
                 {$this->promoterJoinSql()}
@@ -178,6 +205,7 @@ class RevoOrderHistory extends Model
         return "FROM {$this->submissionTable} AS s
                 INNER JOIN revo_forms AS f ON s.form_id = f.id AND f.form_type = 1
                 INNER JOIN revo_products AS p ON f.product_id = p.id
+                LEFT JOIN revo_company AS pc ON pc.id = p.company_id
                 INNER JOIN revo_brands AS b ON p.brand_id = b.id
                 INNER JOIN revo_products_promote AS pp ON pp.id = s.promote_id AND pp.status IN (0, 1, 2)
                 {$this->promoterJoinSql()}
@@ -248,13 +276,34 @@ class RevoOrderHistory extends Model
         $refundImage = (string)($row['refund_image'] ?? '');
         $imageUrl = $this->submissionImageUrl((string)($row['submission'] ?? ''));
 
+        $productPrice = $this->numericAmount($row['order_amount'] ?? null);
+        $lessAmount = $this->numericAmount($row['submission_less'] ?? $row['promote_less'] ?? null);
+        $expectedPrice = $productPrice !== null
+            ? round($productPrice - ($lessAmount ?? 0), 2)
+            : null;
+
         $formatted = [
+            'id' => (int)$row['submission_id'],
             'submission_id' => (int)$row['submission_id'],
             'status' => $status['label'],
             'status_code' => $status['code'],
             'image' => $imageUrl,
             'image_url' => $imageUrl,
             'logo' => $imageUrl,
+            'product_id' => (int)$row['product_id'],
+            'product_name' => (string)($row['product_name'] ?? ''),
+            'company_name' => (string)($row['company_name'] ?? ''),
+            'promoted_by' => (string)($row['promoted_by_name'] ?? ''),
+            'promoter_type' => (string)($row['promoted_by_type'] ?? ''),
+            'submission_channel' => ((string)($row['promoted_by_type'] ?? '') === 'mediator') ? 'Mediator' : 'Direct',
+            'created_on' => (string)($row['submission_created_on'] ?? ''),
+            'updated_on' => (string)($row['submission_updated_on'] ?? ''),
+            'submission' => $row['submission'] ?? null,
+            'form_json' => $row['form_json'] ?? '[]',
+            'refund_form_json' => $row['refund_form_json'] ?? '[]',
+            'product_price' => $productPrice,
+            'less' => $lessAmount,
+            'expected_price' => $expectedPrice,
             'product' => [
                 'id' => (int)$row['product_id'],
                 'name' => $row['product_name'],
@@ -266,6 +315,7 @@ class RevoOrderHistory extends Model
                 'order_limit' => (int)$row['product_order_limit'],
                 'brand_id' => (int)$row['brand_id'],
                 'brand_name' => $row['brand_name'],
+                'company_name' => (string)($row['company_name'] ?? ''),
                 'promoted_by_name' => (string)($row['promoted_by_name'] ?? ''),
                 'promoted_by_type' => (string)($row['promoted_by_type'] ?? ''),
             ],
@@ -274,6 +324,7 @@ class RevoOrderHistory extends Model
                 'form_id' => (int)$row['form_id'],
                 'promote_id' => (int)$row['promote_id'],
                 'form_name' => $row['form_name'],
+                'form_json' => $row['form_json'] ?? '[]',
                 'submission' => $row['submission'],
                 'promote_status' => isset($row['promote_status']) ? (int)$row['promote_status'] : 0,
                 'promote_common_id' => isset($row['promote_common_id']) ? (int)$row['promote_common_id'] : 0,
@@ -281,6 +332,7 @@ class RevoOrderHistory extends Model
                 'updated_on' => $row['submission_updated_on'],
             ],
             'refund_submission' => null,
+            'refund_submission_id' => null,
             'refund_remark' => '',
             'refund_image' => '',
             'refund_image_url' => '',
@@ -291,23 +343,45 @@ class RevoOrderHistory extends Model
                 'id' => (int)$row['refund_id'],
                 'submission_id' => (int)$row['submission_id'],
                 'submission_text' => $row['refund_submission_text'],
+                'submission' => $row['refund_submission_text'],
                 'accept_status' => $refundAcceptStatus,
                 'accept_reject_remark' => $row['refund_remark'],
                 'accept_reject_screenshot' => $row['refund_image'],
                 'created_on' => $row['refund_created_on'],
                 'updated_on' => $row['refund_updated_on'],
             ];
+            $formatted['refund_submission_id'] = (int)$row['refund_id'];
             $formatted['refund_submission_count'] = 1;
             $formatted['refund_accept_status'] = $refundAcceptStatus;
+            $formatted['refund_accept_reject_remark'] = (string)($row['refund_remark'] ?? '');
             $formatted['refund_remark'] = (string)($row['refund_remark'] ?? '');
             $formatted['refund_image'] = $refundImage;
-            $formatted['refund_image_url'] = $refundImage !== '' ? UPLOAD_URL . 'refunds/' . $refundImage : '';
+            $formatted['refund_screenshot'] = $refundImage;
+            $formatted['refund_accept_reject_screenshot'] = $refundImage;
+            $formatted['refund_image_url'] = $refundImage !== ''
+                ? (preg_match('#^https?://#i', $refundImage) ? $refundImage : rtrim(UPLOAD_URL, '/') . '/refunds/' . ltrim($refundImage, '/'))
+                : '';
         } else {
             $formatted['refund_submission_count'] = 0;
             $formatted['refund_accept_status'] = null;
         }
 
         return $formatted;
+    }
+
+    private function numericAmount(mixed $value): ?float
+    {
+        if ($value === null || $value === '') {
+            return null;
+        }
+        if (is_numeric($value)) {
+            return (float)$value;
+        }
+        $normalized = preg_replace('/[^0-9.\-]/', '', (string)$value);
+        if ($normalized === null || $normalized === '' || !is_numeric($normalized)) {
+            return null;
+        }
+        return (float)$normalized;
     }
 
     private function submissionImageUrl(string $submissionJson): string

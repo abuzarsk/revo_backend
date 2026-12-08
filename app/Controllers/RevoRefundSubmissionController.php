@@ -165,8 +165,9 @@ class RevoRefundSubmissionController extends Controller
             return;
         }
 
-        if ((int)$user['role'] !== 2 && (int)$user['role'] !== 3) {
-            $this->error('You are not authorized to update refund submission status.', 401);
+        // Only the product company may accept/reject refunds (not mediators).
+        if ((int)$user['role'] !== 2) {
+            $this->error('Only the company can accept or reject refund submissions.', 401);
             return;
         }
 
@@ -240,8 +241,7 @@ class RevoRefundSubmissionController extends Controller
     }
 
     /**
-     * Company: any refund on their product.
-     * Mediator: only refunds on their own actively promoted product.
+     * Only the product company can accept/reject — irrespective of who promoted.
      */
     private function assertCanReviewRefund(array $user, int $formSubmissionId): bool
     {
@@ -255,35 +255,14 @@ class RevoRefundSubmissionController extends Controller
         if ($role === 2) {
             $company = $this->model('RevoCompany')->getByUserId((int)$user['sub']);
             $companyId = (int)($company['company'] ?? 0);
-            // Company may only decide refunds for their own promote — not mediator promotes.
-            if (
-                $companyId <= 0
-                || $companyId !== (int)$context['product_company_id']
-                || (int)$context['promote_company_id'] <= 0
-                || (int)$context['promote_mediator_id'] > 0
-            ) {
-                $this->error('Only the mediator who promoted this product can accept or reject its refunds.', 401);
+            if ($companyId <= 0 || $companyId !== (int)$context['product_company_id']) {
+                $this->error('Only the company that owns this product can accept or reject its refunds.', 401);
                 return false;
             }
             return true;
         }
 
-        if ($role === 3) {
-            $mediator = $this->model('RevoMediator')->getByUserId((int)$user['sub']);
-            $mediatorId = (int)($mediator['id'] ?? 0);
-            if (
-                $mediatorId <= 0
-                || (int)$context['promote_mediator_id'] !== $mediatorId
-                || (int)$context['promote_company_id'] !== -1
-                || (int)$context['promote_status'] !== 1
-            ) {
-                $this->error('Only the mediator who promoted this product can accept or reject its refunds.', 401);
-                return false;
-            }
-            return true;
-        }
-
-        $this->error('You are not authorized to update refund submission status.', 401);
+        $this->error('Only the company can accept or reject refund submissions.', 401);
         return false;
     }
 
